@@ -1,0 +1,34 @@
+{
+  "protocol_id": "earnings_readthrough_v1",
+  "firms_audited": 20,
+  "sectors_audited": 5,
+  "firm_quarters_audited": 60,
+  "item202_8k_coverage_count": 60,
+  "ex99_press_release_coverage_count": 60,
+  "ex99_table_parsed_count": 60,
+  "ex99_table_within_0p5pct_of_xbrl_count": 60,
+  "ex99_table_reconciliation_rate": 1.0,
+  "median_q2_8k_to_10q_lag_days": 1.0,
+  "max_q2_8k_to_10q_lag_days": 13,
+  "median_q4_8k_to_10k_lag_days": 8.0,
+  "max_q4_8k_to_10k_lag_days": 37,
+  "wire_dateline_to_8k_lag_days_distribution": {
+    "min": 0,
+    "median": 0.0,
+    "max": 0
+  },
+  "certified_actionable_peer_target_pairs": 72,
+  "certified_pairs_by_sector": {
+    "airlines_transport": 14,
+    "enterprise_software": 14,
+    "medtech_industrials": 15,
+    "retail_consumer": 15,
+    "semis_hardware": 14
+  },
+  "certified_pairs_by_quarter": {
+    "2024Q2": 25,
+    "2024Q4": 25,
+    "2025Q2": 22
+  },
+  "local_cache_used_mb": 7.15
+}

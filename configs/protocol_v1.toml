@@ -1,0 +1,91 @@
+# Pre-Registered Experimental Protocol v1.0
+# Project 01: Directional Information Transfer from Corporate Earnings Disclosures
+
+[meta]
+protocol_id = "earnings_readthrough_v1"
+frozen_date = "2026-12-19"
+primary_outcome = "yoy_quarterly_gaap_revenue_growth_pp"
+primary_comparison = "M5_vs_M3_paired_mae"
+min_economically_meaningful_mae_reduction_pp = 0.10
+
+[storage]
+# Strict local disk guard for lightweight Phase 0 audit (< 50 MB)
+local_cache_dir = "data/cache/edgar_phase0"
+max_local_cache_mb = 45.0
+sec_rate_limit_req_per_sec = 7.0
+
+[universe]
+mode = "core_5_sectors" # Options: "core_5_sectors" | "full_us_operating"
+currency = "USD"
+min_trailing_4q_revenue_usd = 100_000_000
+exclude_sic_ranges = [
+    [4900, 4999], # Regulated utilities
+    [6000, 6999], # Financials, banks, insurance, REITs, SPACs (6770)
+    [9000, 9999], # Public administration / non-classifiable
+]
+retain_delisted_and_acquired = true
+
+[universe.core_sectors]
+semis_hardware = [3570, 3571, 3572, 3575, 3576, 3577, 3661, 3663, 3669, 3670, 3672, 3674, 3678, 3679, 3825]
+enterprise_software = [7370, 7371, 7372, 7373, 7374]
+airlines_transport = [4011, 4210, 4213, 4512, 4513, 4731]
+retail_consumer = [5200, 5211, 5311, 5331, 5399, 5411, 5600, 5621, 5651, 5700, 5731, 5812, 5912, 5940, 5961]
+medtech_industrials = [3510, 3523, 3531, 3559, 3560, 3841, 3842, 3843, 3844, 3845]
+
+[clock]
+# Asymmetric timestamp conservatism:
+# Peer eligibility uses MAX (EDGAR 8-K acceptance timestamp).
+# Target unannounced status uses MIN (earliest of 8-K accept, event reportDate, Item 2.02 issue date,
+# EX-99.1 dateline, preliminary 8-K, and 10-Q/10-K acceptance) minus safety_buffer_days.
+peer_availability_rule = "edgar_8k_acceptance_upper_bound"
+target_unannounced_rule = "earliest_public_reveal_lower_bound"
+target_safety_buffer_days = 1
+strict_period_end_alignment_max_days = 7
+staggered_bellwether_period_diff_days = [20, 45]
+min_peer_lead_days = 2
+max_peer_lead_days = 40
+
+[xbrl]
+# ASC 606 (2018+) and pre-2018 US-GAAP consolidated revenue tag priority waterfall
+revenue_concepts_priority = [
+    "RevenueFromContractWithCustomerExcludingAssessedTax",
+    "RevenueFromContractWithCustomerIncludingAssessedTax",
+    "Revenues",
+    "SalesRevenueNet",
+    "SalesRevenueGoodsNet",
+    "OperatingRevenues",
+    "SalesRevenueServicesNet",
+]
+q_standalone_duration_days = [75, 105]
+q_retail_16wk_duration_days = [106, 118]
+q3_ytd_duration_days = [255, 290]
+fy_duration_days = [350, 380]
+use_sec_frame_tag = false # Must remain false to prevent comparative-column restatement leakage
+selection_rule = "argmin_filed_date"
+
+[splits]
+train = ["2016-01-01", "2021-12-31"]
+validation = ["2022-01-01", "2023-12-31"]
+historical_test = ["2024-01-01", "2024-12-31"]
+prospective_post_cutoff_holdout = ["2025-01-01", "2026-09-30"]
+
+[models]
+top_k_peers = 5
+surprise_volatility_floor_pp = 1.0
+huber_delta = 1.5
+chronobert_repo_template = "manelalab/chrono-bert-v1-{prev_year}1231"
+frozen_teacher_model = "meta-llama/Meta-Llama-3.1-70B-Instruct"
+frozen_teacher_release_cutoff = "2024-07-23"
+
+[deacs_schema]
+channels = [
+    "c1_shared_end_market_demand",
+    "c2_industry_pricing_capacity",
+    "c3_competitive_share_shift",
+    "c4_supply_chain_input_shock",
+    "c5_idiosyncratic_operational",
+    "c6_inorganic_accounting_wedge",
+    "c7_forward_run_rate_inflection",
+]
+require_verbatim_evidence_span = true
+enable_entity_and_numeric_neutering = true

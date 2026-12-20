@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "earnings-readthrough"
+version = "0.1.0"
+description = "Point-in-time cross-company earnings intelligence and de-biased causal attribution transfer"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+    { name = "Dheeraj Dhillon" }
+]
+# Core Phase 0 ingestion, asymmetric clock, XBRL parser, EX-99.1 parser, and leakage CI
+# intentionally use zero external dependencies so they run anywhere with <50 MB footprint.
+dependencies = []
+
+[project.optional-dependencies]
+core = [
+    "numpy>=1.26",
+    "scipy>=1.12",
+    "pandas>=2.2",
+    "pyarrow>=15.0",
+    "scikit-learn>=1.4",
+    "lightgbm>=4.3",
+]
+gpu = [
+    "torch>=2.4",
+    "transformers>=4.48.0",
+    "datasets>=2.20",
+    "accelerate>=0.33",
+    "vllm>=0.6.0",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/earnings_readthrough"]

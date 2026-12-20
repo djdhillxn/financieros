@@ -1,0 +1,27 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# Data caches & large bulk artifacts (kept outside git; hashes tracked in data_manifests/)
+data/raw/
+data/cache/
+data/processed/
+*.parquet
+*.zip
+*.htm.gz
+*.json.gz
+
+# Secrets & environment
+.env
+.env.*
+
+# OS
+.DS_Store
