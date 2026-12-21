@@ -2,21 +2,30 @@
 
 Extracts strictly point-in-time disclosures from SEC Form 8-K earnings submissions:
   1. Press-release issue dates from Item 2.02 prose and Exhibit 99.1 wire datelines.
-  2. As-announced 3-month GAAP revenue (current quarter & prior-year comparative) from
-     Exhibit 99.1 condensed income statement HTML tables (with headline fallback).
-  3. Organic / constant-currency vs. GAAP revenue growth wedges (Channel c6).
-  4. Forward next-quarter revenue guidance ranges ($ range, $ +/- band, or YoY % range).
-  5. Verbatim driver sentences and entity-/number-neutered narrative text for ChronoBERT.
+  2. Clean `prose_narrative` separated from multi-row financial statement grids (preserving
+     1-row layout/bullet tables and management quotes while eliminating `[NUM]` table walls).
+  3. As-announced 3-month GAAP revenue (current quarter & prior-year comparative) from
+     Exhibit 99.1 condensed income statement HTML tables (with Q4 table-header year fallback).
+  4. Organic / constant-currency vs. GAAP consolidated revenue growth wedges (Channel c6).
+  5. Forward next-quarter consolidated revenue guidance ranges ($ range, $ +/- band, YoY % range,
+     across both prose and HTML guidance tables, strictly rejecting Full-Year ranges).
+  6. Shared `parse_complete_8k_release` pipeline used across audit and async ingestion scripts.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
+import hashlib
 import html
 from html.parser import HTMLParser
 import re
 from typing import Any
+
+from earnings_readthrough.entity_neuterer import (
+    UniverseEntityGazetteer,
+    neuter_release_text,
+)
 
 MONTH_MAP: dict[str, int] = {
     "january": 1,
@@ -55,6 +64,12 @@ DATE_MDY_RE = re.compile(
     re.IGNORECASE,
 )
 
+_STANDALONE_NUMERIC_CELL_RE = re.compile(
+    r"^(?:\$?\s*\(?-?\d[\d,]*(?:\.\d+)?\)?\s*%?(?:\s*\([a-z0-9]\))?|"
+    r"[\$%—–\-]+|n/?a|nm|\*+)$",
+    re.IGNORECASE,
+)
+
 
 def parse_english_date(month_str: str, day_str: str, year_str: str) -> date | None:
     m_key = month_str.lower().rstrip(".")
@@ -67,8 +82,61 @@ def parse_english_date(month_str: str, day_str: str, year_str: str) -> date | No
         return None
 
 
+def _is_accounting_grid_table(rows: list[list[str]]) -> bool:
+    """Distinguish multi-row numeric accounting tables from HTML bullet/layout wrapper tables.
+
+    Many issuers wrap individual bullet points (`<tr><td>•</td><td>Narrative...</td></tr>`)
+    inside 1-row or multi-row layout `<table>` tags. Those have long prose cells and < 2
+    standalone numeric cells per row, so they MUST be kept in `prose_narrative`.
+    True financial grids (Income Statements, Balance Sheets, Cash Flows, Reconciliations)
+    contain >= 3 rows each with >= 2 standalone numeric/currency/percent cells.
+    """
+    if len(rows) < 3:
+        return False
+
+    numeric_grid_rows = 0
+    total_numeric_cells = 0
+    for row in rows:
+        non_empty = [c.strip() for c in row if c.strip()]
+        if len(non_empty) < 2:
+            continue
+        num_cells = sum(1 for c in non_empty if len(c) <= 24 and _STANDALONE_NUMERIC_CELL_RE.match(c))
+        # Exclude rows containing a long narrative sentence (>= 16 words in a single cell)
+        max_words = max((len(c.split()) for c in non_empty), default=0)
+        if num_cells >= 2 and max_words < 16:
+            numeric_grid_rows += 1
+            total_numeric_cells += num_cells
+
+    return numeric_grid_rows >= 3 or (numeric_grid_rows >= 2 and total_numeric_cells >= 6)
+
+
+def _trim_safe_harbor_boilerplate(text: str, min_offset: int = 1500) -> str:
+    """Trim trailing PSLRA Forward-Looking Statements / Safe Harbor legal boilerplate when safe."""
+    pattern = re.compile(
+        r"\n\s*(?:FORWARD[- ]LOOKING\s+STATEMENTS|Forward[- ]Looking\s+Statements|"
+        r"SAFE\s+HARBOR\s+STATEMENT|Safe\s+Harbor\s+Statement|"
+        r"CAUTIONARY\s+(?:NOTE|STATEMENT)\s+REGARDING\s+FORWARD[- ]LOOKING)\b"
+    )
+    for m in pattern.finditer(text):
+        if m.start() < min_offset:
+            continue
+        tail_lower = text[m.start() : m.start() + 3000].lower()
+        # Only trim if no Business Outlook / Guidance section follows after the Safe Harbor notice
+        if not re.search(r"\n\s*(?:business\s+outlook|third|fourth|first|second)\s+quarter[^\n]{0,40}outlook", tail_lower):
+            return text[: m.start()].rstrip()
+    return text
+
+
+@dataclass(frozen=True)
+class ParsedHTMLDocument:
+    full_text: str
+    prose_narrative: str
+    tables: list[list[list[str]]]
+    table_captions: list[str]
+
+
 class _StructuredHTMLParser(HTMLParser):
-    """Extracts clean narrative paragraphs and structured 2D tables while skipping iXBRL hidden blocks."""
+    """Extracts full text, table-stripped prose narrative, and 2D tables while skipping iXBRL hidden blocks."""
 
     SKIP_TAGS = frozenset({"style", "script", "head", "title", "ix:header", "ix:hidden"})
     BLOCK_TAGS = frozenset({"p", "div", "li", "tr", "h1", "h2", "h3", "h4", "br", "hr"})
@@ -83,9 +151,18 @@ class _StructuredHTMLParser(HTMLParser):
         self._current_row: list[str] = []
         self._current_table: list[list[str]] = []
         self._current_table_caption: str = ""
+        self._current_table_text_chunks: list[str] = []
         self.tables: list[list[list[str]]] = []
         self.table_captions: list[str] = []
         self._text_chunks: list[str] = []
+        self._prose_chunks: list[str] = []
+
+    def _append_chunk(self, s: str) -> None:
+        self._text_chunks.append(s)
+        if self._in_table > 0:
+            self._current_table_text_chunks.append(s)
+        else:
+            self._prose_chunks.append(s)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
@@ -94,15 +171,18 @@ class _StructuredHTMLParser(HTMLParser):
             return
         if self._skip_depth > 0:
             return
-        if t in self.BLOCK_TAGS:
-            self._text_chunks.append("\n")
         if t == "table":
-            self._in_table += 1
-            if self._in_table == 1:
+            if self._in_table == 0:
+                recent_tail = "".join(self._text_chunks[-60:])
+                self._current_table_caption = " ".join(recent_tail.split())[-450:]
                 self._current_table = []
-                recent_tail = "".join(self._text_chunks[-40:])
-                self._current_table_caption = " ".join(recent_tail.split())[-350:]
-        elif t == "tr" and self._in_table == 1:
+                self._current_table_text_chunks = ["\n"]
+            self._in_table += 1
+            self._text_chunks.append("\n")
+            return
+        if t in self.BLOCK_TAGS:
+            self._append_chunk("\n")
+        if t == "tr" and self._in_table == 1:
             self._current_row = []
         elif t in {"td", "th"} and self._in_table == 1:
             self._in_cell = True
@@ -124,46 +204,73 @@ class _StructuredHTMLParser(HTMLParser):
         if t in {"td", "th"} and self._in_table == 1 and self._in_cell:
             cell_txt = " ".join("".join(self._current_cell).split())
             self._current_row.append(cell_txt)
-            # Pad colspan slots with empty markers so column alignment stays intact
             for _ in range(self._current_colspan - 1):
                 self._current_row.append("")
             self._in_cell = False
-            self._text_chunks.append(" ")
+            self._append_chunk(" ")
         elif t == "tr" and self._in_table == 1:
             if any(c.strip() for c in self._current_row):
                 self._current_table.append(self._current_row)
+            self._append_chunk("\n")
         elif t == "table":
-            if self._in_table == 1 and self._current_table:
-                if self._current_table_caption:
-                    # Prepend synthetic metadata caption check via companion list
-                    self.table_captions.append(self._current_table_caption)
+            if self._in_table == 1:
+                if self._current_table:
+                    self.table_captions.append(self._current_table_caption or "")
+                    self.tables.append(self._current_table)
+                    if not _is_accounting_grid_table(self._current_table):
+                        self._prose_chunks.extend(self._current_table_text_chunks)
+                        self._prose_chunks.append("\n")
                 else:
-                    self.table_captions.append("")
-                self.tables.append(self._current_table)
+                    self._prose_chunks.extend(self._current_table_text_chunks)
+                self._current_table_text_chunks = []
             if self._in_table > 0:
                 self._in_table -= 1
         elif t in self.BLOCK_TAGS:
-            self._text_chunks.append("\n")
+            self._append_chunk("\n")
 
     def handle_data(self, data: str) -> None:
         if self._skip_depth > 0:
             return
         cleaned = data.replace("\xa0", " ")
-        self._text_chunks.append(cleaned)
+        self._append_chunk(cleaned)
         if self._in_cell:
             self._current_cell.append(cleaned)
 
-    def get_clean_text(self) -> str:
-        raw = html.unescape("".join(self._text_chunks))
+    @staticmethod
+    def _normalize_chunks(chunks: list[str]) -> str:
+        raw = html.unescape("".join(chunks))
         lines = [" ".join(line.split()) for line in raw.splitlines()]
         return "\n".join(line for line in lines if line)
 
+    def get_clean_text(self) -> str:
+        return self._normalize_chunks(self._text_chunks)
 
-def parse_html_document(raw_html: str) -> tuple[str, list[list[list[str]]]]:
+    def get_prose_narrative(self) -> str:
+        prose = self._normalize_chunks(self._prose_chunks)
+        return _trim_safe_harbor_boilerplate(prose)
+
+
+def parse_html_document_structured(raw_html: str) -> ParsedHTMLDocument:
     parser = _StructuredHTMLParser()
     parser.feed(raw_html)
     parser.close()
-    return parser.get_clean_text(), parser.tables
+    full_txt = parser.get_clean_text()
+    prose_txt = parser.get_prose_narrative()
+    # Fallback if an unusual release wrapped 100% of prose inside giant mixed tables
+    if len(prose_txt) < 350 and len(full_txt) > 800:
+        prose_txt = _trim_safe_harbor_boilerplate(full_txt)
+    return ParsedHTMLDocument(
+        full_text=full_txt,
+        prose_narrative=prose_txt,
+        tables=parser.tables,
+        table_captions=parser.table_captions,
+    )
+
+
+def parse_html_document(raw_html: str) -> tuple[str, list[list[list[str]]]]:
+    """Backward-compatible 2-tuple wrapper returning `(full_text, tables)`."""
+    doc = parse_html_document_structured(raw_html)
+    return doc.full_text, doc.tables
 
 
 def select_earnings_exhibit_filename(index_json: dict[str, Any], primary_doc: str = "") -> str | None:
@@ -177,9 +284,8 @@ def select_earnings_exhibit_filename(index_json: dict[str, Any], primary_doc: st
             continue
         if name == primary_doc or lower.endswith(("-index.htm", "-index.html", "-index-headers.html")):
             continue
-        if lower.startswith("R") and lower[1:].split(".")[0].isdigit():
+        if lower.startswith("r") and lower[1:].split(".")[0].isdigit():
             continue
-        # Score exhibit names: strongly prefer 99.1 / ex991 / er / pressrelease over 99.2 slides
         score = 0
         if re.search(r"99[\._\-]?0?1\b|ex991|991", lower):
             score += 100
@@ -205,7 +311,6 @@ def select_earnings_exhibit_filename(index_json: dict[str, Any], primary_doc: st
 
 def extract_item202_issue_date(eight_k_text: str, period_end: date | None = None) -> date | None:
     """Extract explicit press-release issue date from Form 8-K Item 2.02 prose."""
-    # Focus around Item 2.02 section if present
     m_sec = re.search(r"Item\s+2\.02\b", eight_k_text, re.IGNORECASE)
     window = eight_k_text[m_sec.start() : m_sec.start() + 2500] if m_sec else eight_k_text[:4000]
 
@@ -225,10 +330,10 @@ def extract_item202_issue_date(eight_k_text: str, period_end: date | None = None
 def extract_ex99_dateline_date(ex99_text: str, period_end: date | None = None) -> date | None:
     """Extract wire dateline date from the opening header of an Exhibit 99.1 earnings release."""
     head = ex99_text[:3000]
-    # Look for classic wire datelines: "CITY, State, Month DD, YYYY --" or "--(BUSINESS WIRE)--Month DD, YYYY"
     wire_patterns = [
         rf"(?:[A-Z][A-Za-z\.\s]{{2,30}},\s*)?({MONTH_PATTERN})\s+([0-3]?\d)\s*,\s*(20[12]\d)\s*(?:--|—|–|/PRNewswire|\(BUSINESS\s+WIRE\)|\(GLOBE\s+NEWSWIRE\)|-)",
         rf"\((?:BUSINESS\s+WIRE|GLOBE\s+NEWSWIRE|PRNewswire)\)\s*(?:--|—|–|-)?\s*({MONTH_PATTERN})\s+([0-3]?\d)\s*,\s*(20[12]\d)",
+        rf"\(({MONTH_PATTERN})\s+([0-3]?\d)\s*,\s*(20[12]\d)\)\s*(?:--|—|–|-)",
     ]
     for pat in wire_patterns:
         for m in re.finditer(pat, head):
@@ -236,7 +341,6 @@ def extract_ex99_dateline_date(ex99_text: str, period_end: date | None = None) -
             if d is not None and (period_end is None or d > period_end):
                 return d
 
-    # Fallback: first post-period_end date in the top 1,500 chars that is not a quarter-end phrase
     for m in DATE_MDY_RE.finditer(head[:1800]):
         prefix = head[max(0, m.start() - 35) : m.start()].lower()
         if any(w in prefix for w in ("ended", "ending", "as of", "through", "prior")):
@@ -252,14 +356,12 @@ def _parse_numeric_cell(cell: str) -> float | None:
     if not s or s in {"-", "—", "–", "$", "%", "N/A", "n/a", "*"}:
         return None
     s = s.replace("$", "").replace(",", "").strip()
-    # Ignore percentage cells
     if "%" in s:
         return None
     neg = False
     if s.startswith("(") and s.endswith(")"):
         neg = True
         s = s[1:-1].strip()
-    # Strip trailing footnote superscripts if separated by space, e.g. "16,658 (1)"
     s = re.sub(r"\s+\(\d+\)$", "", s)
     if not re.fullmatch(r"-?\d+(?:\.\d+)?", s):
         return None
@@ -274,7 +376,6 @@ def _collapse_row_numbers(row: list[str]) -> list[tuple[int, float]]:
     for idx, cell in enumerate(row):
         val = _parse_numeric_cell(cell)
         if val is not None:
-            # Skip numbers immediately followed by a standalone '%' cell (e.g. ['11.1', '%'])
             next_non_empty = ""
             for j in range(idx + 1, min(idx + 3, n)):
                 if row[j].strip():
@@ -318,9 +419,16 @@ def extract_table_3m_revenue(
     period_end: date,
     full_text: str = "",
 ) -> TableRevenueExtraction | None:
-    """Locate the Condensed Consolidated Statements of Operations table and parse 3M GAAP revenue."""
-    cur_yr = str(period_end.year)
-    prev_yr = str(period_end.year - 1)
+    """Locate the Condensed Consolidated Statements of Operations table and parse 3M GAAP revenue.
+
+    Includes automatic Q4 year-anchor fallback if an approximate post-Feb filing-derived `period_end`
+    lands in year `Y` while the table headers report `Three Months Ended December 31, Y-1 and Y-2`.
+    """
+    base_cur_yr = str(period_end.year)
+    base_prev_yr = str(period_end.year - 1)
+    fallback_cur_yr = str(period_end.year - 1)
+    fallback_prev_yr = str(period_end.year - 2)
+
     doc_lower = full_text.lower()
     doc_default_mult = 1_000.0 if ("(in thousands" in doc_lower and "(in millions" not in doc_lower) else 1_000_000.0
 
@@ -332,13 +440,11 @@ def extract_table_3m_revenue(
         header_rows = tbl[: min(8, len(tbl))]
         header_blob = " ".join(" ".join(r) for r in header_rows).lower()
 
-        # Skip pure balance sheet, cash flow, or guidance-only tables
         if "balance sheet" in header_blob and "operations" not in header_blob and "income" not in header_blob:
             continue
         if "guidance" in header_blob or "outlook" in header_blob:
             continue
 
-        # Detect scale multiplier in table headers (falling back to document-level financial table convention)
         mult = doc_default_mult
         if "in thousands" in header_blob or "($000" in header_blob or "$ in thousands" in header_blob:
             mult = 1_000.0
@@ -347,7 +453,6 @@ def extract_table_3m_revenue(
         elif "in millions" in header_blob or "millions of dollars" in header_blob:
             mult = 1_000_000.0
 
-        # Score table as an income statement
         full_blob = " ".join(" ".join(r) for r in tbl[:25]).lower()
         is_income_stmt = sum(
             kw in full_blob
@@ -360,10 +465,10 @@ def extract_table_3m_revenue(
             "three months" in header_blob
             or "three and " in header_blob
             or "quarter ended" in header_blob
+            or "quarters ended" in header_blob
             or "13 weeks" in header_blob
             or "12 weeks" in header_blob
         )
-        # Check column header row specifically (excluding title lines like "For the Three and Six Months")
         col_hdr_blob = " ".join(
             " ".join(r) for r in header_rows if "three and " not in " ".join(r).lower()
         ).lower()
@@ -382,18 +487,23 @@ def extract_table_3m_revenue(
             three_m_pos >= 0 and ytd_pos_candidates and min(ytd_pos_candidates) < three_m_pos
         )
 
-        # Determine year ordering in header columns (e.g., [2024, 2023] vs [2023, 2024])
-        year_tokens: list[str] = []
+        # Collect all 4-digit years in header rows; fall back to {Y-1, Y-2} when a Feb/Mar Q4 filing
+        # had an approximate period_end in year Y and `Y` never appears in the table header.
+        all_hdr_years: list[str] = []
         for hr in header_rows:
             for c in hr:
-                for ym in re.findall(r"\b(20[12]\d)\b", c):
-                    if ym in {cur_yr, prev_yr}:
-                        year_tokens.append(ym)
+                all_hdr_years.extend(re.findall(r"\b(20[12]\d)\b", c))
+
+        if base_cur_yr not in all_hdr_years and fallback_cur_yr in all_hdr_years and fallback_prev_yr in all_hdr_years:
+            cur_yr, prev_yr = fallback_cur_yr, fallback_prev_yr
+        else:
+            cur_yr, prev_yr = base_cur_yr, base_prev_yr
+
+        year_tokens = [ym for ym in all_hdr_years if ym in {cur_yr, prev_yr}]
         ascending_years = (
             len(year_tokens) >= 2 and year_tokens[0] == prev_yr and year_tokens[1] == cur_yr
         )
 
-        # Scan rows for top-line revenue label
         for r in tbl:
             label_cells = [c.strip() for c in r[:3] if c.strip() and _parse_numeric_cell(c) is None and c.strip() != "$"]
             if not label_cells:
@@ -403,7 +513,6 @@ def extract_table_3m_revenue(
             norm_label = " ".join(norm_label.split())
             if not norm_label:
                 continue
-            # Exclude non-GAAP adjusted revenue rows or YoY % change rows
             if any(bad in norm_label for bad in ("adjusted", "non gaap", "nongaap", "deferred", "cost of", "per share")):
                 continue
 
@@ -418,15 +527,12 @@ def extract_table_3m_revenue(
             raw_nums = [v for _, v in _collapse_row_numbers(r) if v > 10]
             if not raw_nums:
                 continue
-            # Filter out common-size "100.0" (% of revenue) columns when dollar cells are >> 1,000
             if raw_nums[0] >= 5_000:
                 nums = [v for v in raw_nums if v not in {100.0, 100}]
             else:
                 nums = raw_nums
 
-            # Pick 3-month current & prior-year values
             if len(nums) >= 3 and len(year_tokens) >= 3 and year_tokens[:3] == [cur_yr, cur_yr, prev_yr]:
-                # Sequential-quarter layout: [Q_t (cur_yr), Q_{t-1} (cur_yr), Q_{t-4} (prev_yr), ...]
                 cur_val_raw = nums[0]
                 prior_val_raw = nums[2]
             elif three_m_is_second_pair and len(nums) >= 4:
@@ -441,11 +547,9 @@ def extract_table_3m_revenue(
                 if ascending_years and prior_val_raw is not None:
                     cur_val_raw, prior_val_raw = prior_val_raw, cur_val_raw
 
-            # Adjust unit multiplier if values are already reported in full raw dollars (> 5e7)
             eff_mult = 1.0 if cur_val_raw > 50_000_000 else mult
             cur_usd = cur_val_raw * eff_mult
             prior_usd = (prior_val_raw * eff_mult) if (prior_val_raw is not None and prior_val_raw > 0) else None
-            # Guard against picking YTD or EPS columns by checking plausible ratio
             if prior_usd is not None and not (0.2 <= cur_usd / prior_usd <= 5.0):
                 prior_usd = None
 
@@ -478,69 +582,456 @@ class GuidanceRangeExtraction:
     evidence_quote: str
 
 
-def extract_forward_revenue_guidance(ex99_text: str) -> GuidanceRangeExtraction | None:
-    """Extract explicit next-quarter consolidated revenue guidance range when disclosed."""
-    # Pattern 1: "$X.XX billion to $Y.YY billion" (or million) near outlook/expects/guidance + revenue
-    p_range = re.compile(
-        r"([^\n\.]{0,120}?\b(?:expect|expects|guidance|outlook|forecast)[^\n\.]{0,100}?\brevenue[s]?\b[^\n\.]{0,80}?"
-        r"\$\s*(\d+(?:\.\d+)?)\s*(billion|million)?\s*(?:to|and|–|—|-)\s*\$\s*(\d+(?:\.\d+)?)\s*(billion|million))",
-        re.IGNORECASE,
-    )
-    m = p_range.search(ex99_text)
-    if m:
-        u2 = m.group(5).lower()
-        u1 = (m.group(3) or u2).lower()
-        m1 = 1e9 if u1 == "billion" else 1e6
-        m2 = 1e9 if u2 == "billion" else 1e6
-        lo, hi = float(m.group(2)) * m1, float(m.group(4)) * m2
-        if 0 < lo <= hi and (hi - lo) / lo < 0.35:
-            return GuidanceRangeExtraction("dollar_range", lo, hi, 0.5 * (lo + hi), "USD", m.group(1).strip())
+_QUARTER_HORIZON_RE = re.compile(
+    r"\b(?:(?:first|second|third|fourth|next)[-\s]+(?:fiscal\s+)?quarter|"
+    r"[1-4]Q\s*['’]?\d{0,4}|Q[1-4](?:\s+20\d{2}|\s*['’]?\d{2})?|"
+    r"(?:march|june|september|december)\s+quarter|"
+    r"three\s+months\s+ending)\b",
+    re.IGNORECASE,
+)
 
-    # Pattern 2: "revenue to be approximately $X.XX billion, plus or minus $Y million" (AMD / NVDA style)
-    p_pm = re.compile(
-        r"([^\n\.]{0,120}?\brevenue[s]?\s+to\s+be\s+approximately\s+\$\s*(\d+(?:\.\d+)?)\s*(billion|million)"
-        r"\s*,?\s*plus\s+or\s+minus\s+\$\s*(\d+(?:\.\d+)?)\s*(billion|million))",
-        re.IGNORECASE,
-    )
-    m = p_pm.search(ex99_text)
-    if m:
-        mid = float(m.group(2)) * (1e9 if m.group(3).lower() == "billion" else 1e6)
-        band = float(m.group(4)) * (1e9 if m.group(5).lower() == "billion" else 1e6)
-        if mid > band > 0:
-            return GuidanceRangeExtraction(
-                "dollar_plus_minus", mid - band, mid + band, mid, "USD", m.group(1).strip()
+_FULL_YEAR_HORIZON_RE = re.compile(
+    r"\b(?:full[-\s]+year|fiscal[-\s]+year|annual|twelve\s+months\s+ending|FY\s*['’]?20?\d{2})\b",
+    re.IGNORECASE,
+)
+
+_BACKWARD_GUIDANCE_RE = re.compile(
+    r"\b(?:compared\s+(?:to|with)|versus\s+(?:our|the\s+company['’]?s)\s+guidance|"
+    r"above\s+(?:the\s+midpoint\s+of\s+)?(?:our|prior)\s+guidance|"
+    r"exceed(?:s|ed)\s+guidance|consistent\s+with\s+our\s+guidance|achieved\s+.*guidance)\b",
+    re.IGNORECASE,
+)
+
+_NON_TOPLINE_REVENUE_QUALIFIERS = (
+    "unit revenue",
+    "trasm",
+    "prasm",
+    "rasm",
+    "comparable sales",
+    "comparable restaurant",
+    "same-store",
+    "systemwide sales",
+    "system sales",
+    "subscription revenue",
+    "subscription revenues",
+    "deferred revenue",
+    "crpo",
+    "remaining performance",
+    "operating income",
+    "operating margin",
+    "gross margin",
+    "gross profit",
+    "operating expense",
+    "per share",
+    "diluted share",
+    "eps",
+)
+
+
+def _unit_to_mult(unit_str: str | None, fallback_mult: float | None = None) -> float | None:
+    if not unit_str:
+        return fallback_mult
+    u = unit_str.strip().lower()
+    if u in {"billion", "billions", "b"}:
+        return 1e9
+    if u in {"million", "millions", "m"}:
+        return 1e6
+    if u in {"thousand", "thousands", "k"}:
+        return 1e3
+    return fallback_mult
+
+
+def _passes_quarterly_usd_bounds(
+    lo: float,
+    hi: float,
+    ref_quarterly_rev_usd: float | None,
+) -> bool:
+    if not (0.0 < lo <= hi):
+        return False
+    if (hi - lo) / lo > 0.40:
+        return False
+    # Consolidated quarterly revenue of $100M+ TTM issuers is at least $10M (blocks EPS ranges like $1.70-$2.00)
+    if lo < 10_000_000.0:
+        return False
+    if ref_quarterly_rev_usd is not None and ref_quarterly_rev_usd > 0:
+        ratio = (0.5 * (lo + hi)) / ref_quarterly_rev_usd
+        # Blocks Full-Year (~4x quarterly revenue) and tiny sub-segment ranges!
+        if not (0.45 <= ratio <= 1.85):
+            return False
+    return True
+
+
+def _extract_guidance_from_tables(
+    tables: list[list[list[str]]],
+    table_captions: list[str] | None,
+    ref_quarterly_rev_usd: float | None,
+) -> GuidanceRangeExtraction | None:
+    captions = table_captions or [""] * len(tables)
+    for idx, tbl in enumerate(tables):
+        if len(tbl) < 2 or len(tbl) > 20:
+            continue
+        cap = captions[idx] if idx < len(captions) else ""
+        hdr_blob = " ".join(" ".join(r) for r in tbl[: min(3, len(tbl))])
+        ctx = f"{cap} {hdr_blob}".strip()
+        ctx_low = ctx.lower()
+
+        # Skip historical financial statements
+        if any(h in ctx_low for h in ("three months ended", "quarters ended", "six months ended", "nine months ended", "balance sheet")):
+            continue
+        has_forward_kw = any(k in ctx_low for k in ("guidance", "outlook", "forecast", "projected", "three months ending"))
+        if not has_forward_kw and not _QUARTER_HORIZON_RE.search(hdr_blob):
+            continue
+
+        # Ensure table context is quarterly (and NOT a Full-Year guidance table!)
+        if _FULL_YEAR_HORIZON_RE.search(hdr_blob):
+            continue
+        if not _QUARTER_HORIZON_RE.search(hdr_blob):
+            # Check the closest sentence in caption right before the table
+            tail_cap = cap[-240:]
+            if not _QUARTER_HORIZON_RE.search(tail_cap):
+                continue
+            # If caption mentions both "third quarter and full year", make sure full-year isn't last
+            q_matches = list(_QUARTER_HORIZON_RE.finditer(tail_cap))
+            fy_matches = list(_FULL_YEAR_HORIZON_RE.finditer(tail_cap))
+            if fy_matches and q_matches and fy_matches[-1].start() > q_matches[-1].start():
+                continue
+
+        tbl_mult: float | None = None
+        if "in billions" in ctx_low or "$ billions" in ctx_low:
+            tbl_mult = 1e9
+        elif "in millions" in ctx_low or "$ millions" in ctx_low or "($ millions" in ctx_low:
+            tbl_mult = 1e6
+
+        for r in tbl:
+            non_empty = [c.strip() for c in r if c.strip()]
+            if len(non_empty) < 2:
+                continue
+            raw_lbl = non_empty[0]
+            norm_lbl = re.sub(r"\b(?:yoy|year[- ]over[- ]year|y/y|gaap|growth)\b", "", raw_lbl.lower())
+            norm_lbl = " ".join(re.sub(r"[^a-z\s]", " ", norm_lbl).split())
+            if norm_lbl not in {
+                "revenue",
+                "revenues",
+                "total revenue",
+                "total revenues",
+                "total operating revenue",
+                "net sales",
+                "total net sales",
+            }:
+                continue
+
+            val_blob = " | ".join(non_empty[1:])
+            quote = f"{raw_lbl}: {non_empty[1]}"
+
+            # 1) Table dollar range: "$1,700 to $1,800 million" or "$12.5-13.5 billion"
+            m_dr = re.search(
+                r"\$\s*([\d,]+(?:\.\d+)?)\s*(billion|million)?\s*(?:to|and|–|—|-)\s*\$?\s*([\d,]+(?:\.\d+)?)\s*(billion|million)?",
+                val_blob,
+                re.IGNORECASE,
             )
+            if m_dr:
+                m2 = _unit_to_mult(m_dr.group(4), tbl_mult)
+                m1 = _unit_to_mult(m_dr.group(2), m2)
+                if m1 and m2:
+                    lo = float(m_dr.group(1).replace(",", "")) * m1
+                    hi = float(m_dr.group(3).replace(",", "")) * m2
+                    if _passes_quarterly_usd_bounds(lo, hi, ref_quarterly_rev_usd):
+                        return GuidanceRangeExtraction("dollar_range", lo, hi, 0.5 * (lo + hi), "USD", quote[:220])
 
-    # Pattern 3: Quarterly YoY % revenue guidance, e.g., "Total Revenue YoY Up 2% - 4%"
-    p_pct = re.compile(
-        r"([^\n\.]{0,90}?\b(?:[1-4]Q\d{2}|quarter)\b[^\n\.]{0,80}?\brevenue[s]?\b[^\n\.]{0,50}?"
-        r"\b(up|down|increase|decrease)?\s*(\d+(?:\.\d+)?)\s*(?:%|percent)\s*(?:to|–|—|-)\s*(\d+(?:\.\d+)?)\s*(?:%|percent))",
-        re.IGNORECASE,
-    )
-    m = p_pct.search(ex99_text)
-    if m:
-        sign = -1.0 if (m.group(2) or "").lower() in {"down", "decrease"} else 1.0
-        v1, v2 = sign * float(m.group(3)), sign * float(m.group(4))
-        lo, hi = min(v1, v2), max(v1, v2)
-        return GuidanceRangeExtraction("yoy_pct_range", lo, hi, 0.5 * (lo + hi), "pct", m.group(1).strip())
+            # 2) Table YoY % range: "Up 2% - 4%" or "13% - 15%"
+            if "%" in val_blob or "percent" in val_blob.lower() or "yoy" in raw_lbl.lower():
+                m_pr = re.search(
+                    r"\b(up|down|increase|decrease|\+|-)?\s*(\d+(?:\.\d+)?)\s*(?:%|percent)?\s*(?:to|–|—|-)\s*(up|down|-)?\s*(\d+(?:\.\d+)?)\s*(?:%|percent)",
+                    val_blob,
+                    re.IGNORECASE,
+                )
+                if m_pr:
+                    s1 = -1.0 if (m_pr.group(1) or "").lower() in {"down", "decrease", "-"} else 1.0
+                    s2 = -1.0 if (m_pr.group(3) or "").lower() in {"down", "-"} else s1
+                    v1, v2 = s1 * float(m_pr.group(2)), s2 * float(m_pr.group(4))
+                    lo, hi = min(v1, v2), max(v1, v2)
+                    if -60.0 <= lo <= hi <= 150.0 and (hi - lo) <= 25.0:
+                        return GuidanceRangeExtraction("yoy_pct_range", lo, hi, 0.5 * (lo + hi), "pct", quote[:220])
 
     return None
 
 
+_SENTENCE_SPLIT_RE = re.compile(
+    r"(?<!\bInc)(?<!\bCorp)(?<!\bCo)(?<!\bLtd)(?<!\bvs)(?<!\bapprox)(?<!\bJan)(?<!\bFeb)(?<!\bMar)"
+    r"(?<!\bApr)(?<!\bJun)(?<!\bJul)(?<!\bAug)(?<!\bSep)(?<!\bSept)(?<!\bOct)(?<!\bNov)(?<!\bDec)"
+    r"(?<=[a-z0-9%\)\"”’])[\.\!\?]\s+(?=[A-Z•▪◦“\"\(])"
+)
+
+
+def _split_prose_sentences(line: str) -> list[str]:
+    return [seg.strip() for seg in _SENTENCE_SPLIT_RE.split(line) if seg.strip()]
+
+
+def extract_forward_revenue_guidance(
+    ex99_text: str,
+    *,
+    tables: list[list[list[str]]] | None = None,
+    table_captions: list[str] | None = None,
+    reference_quarterly_revenue_usd: float | None = None,
+) -> GuidanceRangeExtraction | None:
+    """Extract explicit next-quarter consolidated revenue guidance across prose bullets and HTML tables."""
+    # 1. Section-aware prose line scan (tracks quarterly vs. full-year outlook subheaders!)
+    active_section: str | None = None  # "quarter" | "full_year" | None
+    section_ttl = 0
+
+    p_dollar_range_expect_first = re.compile(
+        r"(\b(?:expect|expects|expected|forecast|forecasting|guidance|outlook|project|projects|estimating|estimates)\b"
+        r"[^\n]{0,120}?\b(?:total\s+|consolidated\s+)?(?:net\s+sales|revenue[s]?)\b[^\n]{0,80}?"
+        r"\$\s*([\d,]+(?:\.\d+)?)\s*(billion|million)?\s*(?:to|and|–|—|-)\s*\$?\s*([\d,]+(?:\.\d+)?)\s*(billion|million))",
+        re.IGNORECASE,
+    )
+    p_dollar_range_rev_first = re.compile(
+        r"(\b(?:total\s+|consolidated\s+)?(?:net\s+sales|revenue[s]?)\s+"
+        r"(?:is\s+expected\s+to\s+be\s+|expected\s+to\s+be\s+|is\s+projected\s+to\s+be\s+|to\s+be\s+|of\s+|in\s+the\s+range\s+of\s+|between\s+)"
+        r"(?:in\s+the\s+range\s+of\s+|between\s+)?\$\s*([\d,]+(?:\.\d+)?)\s*(billion|million)?\s*"
+        r"(?:to|and|–|—|-)\s*\$?\s*([\d,]+(?:\.\d+)?)\s*(billion|million))",
+        re.IGNORECASE,
+    )
+    p_dollar_pm = re.compile(
+        r"(\b(?:total\s+|consolidated\s+)?(?:net\s+sales|revenue[s]?)\s+(?:is\s+expected\s+)?to\s+be\s+approximately\s+"
+        r"\$\s*([\d,]+(?:\.\d+)?)\s*(billion|million)\s*,?\s*(?:plus\s+or\s+minus|\+/-|±)\s*\$\s*([\d,]+(?:\.\d+)?)\s*(billion|million)?)",
+        re.IGNORECASE,
+    )
+    p_pct_growth = re.compile(
+        r"(\b(?:expect|expects|expected|estimates|estimating|forecast|forecasting|guidance|outlook)\b[^\n]{0,110}?"
+        r"\b(?:total\s+|consolidated\s+)?(?:net\s+sales|revenue[s]?)(?:\s+growth)?\b[^\n]{0,110}?"
+        r"(?:range\s+of\s+(?:approximately\s+)?|between\s+|up\s+|down\s+|increase\s+(?:of\s+)?|decrease\s+(?:of\s+)?)?"
+        r"(up|down|flat)?\s*(\d+(?:\.\d+)?)?\s*(?:%|percent)?\s*(?:to|and|–|—|-)\s*(up|down)?\s*(\d+(?:\.\d+)?)\s*(?:%|percent))",
+        re.IGNORECASE,
+    )
+
+    for raw_line in ex99_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+
+        # Check if this short line is an Outlook/Guidance section subheader
+        if len(line) <= 130:
+            has_q = bool(_QUARTER_HORIZON_RE.search(line))
+            has_fy = bool(_FULL_YEAR_HORIZON_RE.search(line))
+            if has_fy and not has_q:
+                active_section = "full_year"
+                section_ttl = 10
+                continue
+            if has_q and not has_fy and (
+                any(k in low for k in ("outlook", "guidance", "forecast")) or line.endswith(":")
+            ):
+                active_section = "quarter"
+                section_ttl = 10
+                continue
+
+        if section_ttl > 0:
+            section_ttl -= 1
+            if section_ttl == 0:
+                active_section = None
+
+        # Split paragraph into individual sentences so a Full-Year sentence doesn't mask a following Q-ahead sentence
+        for s in _split_prose_sentences(line):
+            if len(s) < 18:
+                continue
+            s_low = s.lower()
+            if _BACKWARD_GUIDANCE_RE.search(s):
+                continue
+            if _FULL_YEAR_HORIZON_RE.search(s):
+                continue
+
+            sent_has_q = bool(_QUARTER_HORIZON_RE.search(s))
+            if active_section == "full_year" and not sent_has_q:
+                continue
+            is_valid_q_context = sent_has_q or (active_section == "quarter")
+            if not is_valid_q_context:
+                continue
+
+            # Guard against non-top-line subjects (unit revenue, subscription revenue, EPS, etc.)
+            # Check prefix up to the dollar/percent figure
+            if any(bad in s_low for bad in _NON_TOPLINE_REVENUE_QUALIFIERS):
+                # Allow if 'revenue' appears BEFORE 'earnings per share' (e.g., TXN/INTC combined sentence)
+                rev_pos = min((p for p in (s_low.find("revenue"), s_low.find("net sales")) if p >= 0), default=9999)
+                bad_before_rev = any(
+                    0 <= s_low.find(bad) <= rev_pos + 18 for bad in _NON_TOPLINE_REVENUE_QUALIFIERS
+                )
+                if bad_before_rev:
+                    continue
+
+            for pat in (p_dollar_range_expect_first, p_dollar_range_rev_first):
+                m = pat.search(s)
+                if m:
+                    m2 = _unit_to_mult(m.group(5))
+                    m1 = _unit_to_mult(m.group(3), m2)
+                    if m1 and m2:
+                        lo = float(m.group(2).replace(",", "")) * m1
+                        hi = float(m.group(4).replace(",", "")) * m2
+                        if _passes_quarterly_usd_bounds(lo, hi, reference_quarterly_revenue_usd):
+                            return GuidanceRangeExtraction(
+                                "dollar_range", lo, hi, 0.5 * (lo + hi), "USD", m.group(1).strip()[:240]
+                            )
+
+            m_pm = p_dollar_pm.search(s)
+            if m_pm:
+                m_mid_u = _unit_to_mult(m_pm.group(3))
+                m_band_u = _unit_to_mult(m_pm.group(5), m_mid_u)
+                if m_mid_u and m_band_u:
+                    mid = float(m_pm.group(2).replace(",", "")) * m_mid_u
+                    band = float(m_pm.group(4).replace(",", "")) * m_band_u
+                    lo, hi = mid - band, mid + band
+                    if mid > band > 0 and _passes_quarterly_usd_bounds(lo, hi, reference_quarterly_revenue_usd):
+                        return GuidanceRangeExtraction(
+                            "dollar_plus_minus", lo, hi, mid, "USD", m_pm.group(1).strip()[:240]
+                        )
+
+            m_pct = p_pct_growth.search(s)
+            if m_pct and ("organic net sales growth(" not in s_low or "reported basis" in s_low):
+                dir1 = (m_pct.group(2) or "").lower()
+                raw_v1 = 0.0 if dir1 == "flat" else (float(m_pct.group(3)) if m_pct.group(3) else None)
+                if raw_v1 is not None:
+                    s1 = -1.0 if dir1 == "down" or "decrease" in m_pct.group(1).lower() else 1.0
+                    s2 = -1.0 if (m_pct.group(4) or "").lower() == "down" else s1
+                    v1 = s1 * raw_v1
+                    v2 = s2 * float(m_pct.group(5))
+                    lo, hi = min(v1, v2), max(v1, v2)
+                    if -60.0 <= lo <= hi <= 150.0 and (hi - lo) <= 25.0:
+                        return GuidanceRangeExtraction(
+                            "yoy_pct_range", lo, hi, 0.5 * (lo + hi), "pct", m_pct.group(1).strip()[:240]
+                        )
+
+    # 2. Structured HTML guidance tables (DAL, ON, INTC)
+    if tables:
+        tbl_res = _extract_guidance_from_tables(tables, table_captions, reference_quarterly_revenue_usd)
+        if tbl_res is not None:
+            return tbl_res
+
+    return None
+
+
+_FORWARD_OR_YTD_DISQUALIFIER_RE = re.compile(
+    r"\b(?:guidance|outlook|expect|expects|expected|estimates|estimating|projects|projected|forecast|"
+    r"full[-\s]+year|fiscal[-\s]+year|six\s+months|nine\s+months|year[-\s]+to[-\s]+date|1H\d{2}|"
+    r"trailing\s+twelve)\b",
+    re.IGNORECASE,
+)
+
+_NON_TOPLINE_ORG_DISQUALIFIERS = (
+    "subscription revenue",
+    "subscription revenues",
+    "crpo",
+    "remaining performance",
+    "systemwide sales",
+    "system sales",
+    "comparable sales",
+    "same-store",
+    "operating income",
+    "operating profit",
+    "gross profit",
+    "net income",
+    "per share",
+    "diluted",
+    "medsurg",
+    "orthopaedics",
+    "diagnostics",
+    "nutrition",
+)
+
+
 def extract_organic_or_cc_growth_pp(ex99_text: str) -> tuple[float | None, str | None]:
-    """Detect explicit organic or constant-currency YoY revenue/net-sales growth rate when disclosed."""
-    patterns = [
-        r"([^\n\.]{0,100}?\borganic\s+(?:constant[- ]currency\s+)?(?:net\s+sales|revenue[s]?)\s+(?:grew|increased|rose|declined|decreased|was\s+up|was\s+down)\s+(?:by\s+)?(\d+(?:\.\d+)?)\s*(?:%|percent))",
-        r"([^\n\.]{0,120}?\b(?:net\s+sales|revenue[s]?)\b[^\n\.]{0,80}?\b(?:up|down|increased|decreased|grew)\s+\d+(?:\.\d+)?\s*(?:%|percent)[^\n\.]{0,60}?\bor\s+(\d+(?:\.\d+)?)\s*(?:%|percent)\s+(?:on\s+an?\s+)?(?:organic|constant[- ]currency))",
-    ]
-    for pat in patterns:
-        m = re.search(pat, ex99_text, re.IGNORECASE)
-        if m:
-            quote = m.group(1).strip()
-            val = float(m.group(2))
-            if any(w in quote.lower() for w in ("declined", "decreased", "was down")):
-                val = -val
-            return val, quote
+    """Detect explicit consolidated organic or constant-currency YoY revenue/net-sales growth rate."""
+    # Prefer organic (strips both FX and M&A) over constant-currency (strips FX) when both appear
+    best_cc: tuple[float, str] | None = None
+
+    p_direct_organic = re.compile(
+        r"(\borganic\s+(?:constant[- ]currency\s+)?(?:net\s+sales|revenue[s]?|sales)"
+        r"(?:\s+growth(?:\s+for\s+underlying\s+base\s+business)?)?\s+"
+        r"(?:of\s+|grew\s+|increased\s+|rose\s+|declined\s+|decreased\s+|was\s+up\s+|was\s+down\s+)"
+        r"(?:by\s+|approximately\s+|about\s+)?(-?\d+(?:\.\d+)?)\s*(?:%|percent))",
+        re.IGNORECASE,
+    )
+    p_reported_then_organic = re.compile(
+        r"(\b(?:consolidated\s+|total\s+|reported\s+)?(?:net\s+sales|revenue[s]?|sales(?:\s+growth)?)\b"
+        r"[^\n]{0,170}?\b(up|down|increased|decreased|grew|growing|declined|rose|fell)?\s*"
+        r"(\d+(?:\.\d+)?)\s*(?:%|percent)\s+(?:on\s+an\s+|in\s+)?organic(?:\s+basis)?)",
+        re.IGNORECASE,
+    )
+    p_paren_cc = re.compile(
+        r"(\b(?:consolidated\s+|total\s+)?(?:revenue[s]?|net\s+sales)\b[^\n]{0,115}?"
+        r"\b(?:increased|decreased|grew|declined|rose|fell|up|down|flat)\b[^\n]{0,45}?"
+        r"\(\s*(up|down|increased|decreased|\+|-)?\s*(?:about\s+|approximately\s+)?(\d+(?:\.\d+)?)\s*(?:%|percent)"
+        r"\s+(?:in\s+|on\s+a\s+)?constant\s+currenc(?:y|ies)\s*\))",
+        re.IGNORECASE,
+    )
+    p_clause_cc = re.compile(
+        r"(\b(?:consolidated\s+|total\s+|reported\s+)?(?:revenue[s]?|net\s+sales)\b[^\n]{0,135}?"
+        r"(?:(?:\b(?:up|down|increased|decreased|grew|growing|declined|representing)\s+\d+(?:\.\d+)?\s*(?:%|percent)"
+        r"[^\n]{0,90}?(?:,|\band\b|\bor\b)\s*(up|down|increased|decreased|-)?\s*(\d+(?:\.\d+)?)\s*(?:%|percent)"
+        r"\s+(?:in\s+|on\s+a\s+)?constant[- ]currenc(?:y|ies)(?:\s+basis)?)|"
+        r"(?:\b(increase|decrease)\s+over\s+prior\s+year\s+of\s+(?:about\s+|approximately\s+)?(\d+(?:\.\d+)?)\s*(?:%|percent)"
+        r"\s+in\s+constant\s+currenc(?:y|ies))))",
+        re.IGNORECASE,
+    )
+
+    for raw_line in ex99_text[:20000].splitlines():
+        for s in _split_prose_sentences(raw_line.strip()):
+            if len(s) < 18 or len(s) > 450:
+                continue
+            s_low = s.lower()
+            if "constant currenc" not in s_low and "organic" not in s_low:
+                continue
+            if _FORWARD_OR_YTD_DISQUALIFIER_RE.search(s):
+                continue
+            if any(bad in s_low for bad in _NON_TOPLINE_ORG_DISQUALIFIERS):
+                continue
+
+            m1 = p_direct_organic.search(s)
+            if m1:
+                quote = m1.group(1).strip()
+                val = float(m1.group(2))
+                if any(w in quote.lower() for w in ("declined", "decreased", "was down")) and val > 0:
+                    val = -val
+                return val, quote
+
+            m2 = p_reported_then_organic.search(s)
+            if m2:
+                quote = m2.group(1).strip()
+                dir_tok = (m2.group(2) or "").lower()
+                val = float(m2.group(3))
+                if dir_tok in {"down", "decreased", "declined", "fell"}:
+                    val = -val
+                return val, quote
+
+            if best_cc is None:
+                m3 = p_paren_cc.search(s)
+                if m3:
+                    quote = m3.group(1).strip()
+                    dir_tok = (m3.group(2) or "").lower()
+                    val = float(m3.group(3))
+                    if dir_tok in {"down", "decreased", "-"} or (
+                        not dir_tok and any(w in quote.lower().split("(")[0] for w in ("decreased", "declined", "down"))
+                    ):
+                        val = -val
+                    best_cc = (val, quote)
+                    continue
+
+                m4 = p_clause_cc.search(s)
+                if m4:
+                    quote = m4.group(1).strip()
+                    if m4.group(3) is not None:
+                        dir_tok = (m4.group(2) or "").lower()
+                        val = float(m4.group(3))
+                        if dir_tok in {"down", "decreased", "-"}:
+                            val = -val
+                    else:
+                        dir_tok = (m4.group(4) or "").lower()
+                        val = float(m4.group(5))
+                        if dir_tok == "decrease":
+                            val = -val
+                    best_cc = (val, quote)
+
+    if best_cc is not None:
+        return best_cc
     return None, None
 
 
@@ -562,11 +1053,15 @@ CHANNEL_SEED_PATTERNS: dict[str, re.Pattern[str]] = {
         re.IGNORECASE,
     ),
     "c5_idiosyncratic_operational": re.compile(
-        r"\b(outage|recall|strike|plant\s+closure|fda\s+approval|clinical\s+hold|crowdstrike)\b",
+        r"\b(outage|recall|strike|plant\s+closure|fda\s+approval|clinical\s+hold|system\s+disruption)\b",
         re.IGNORECASE,
     ),
     "c6_inorganic_accounting_wedge": re.compile(
         r"\b(acquisition\s+of|divestiture|constant\s+currency|foreign\s+exchange|foreign\s+currency|refinery|53rd\s+week)\b",
+        re.IGNORECASE,
+    ),
+    "c7_forward_run_rate_inflection": re.compile(
+        r"\b(inflect(?:ion|ing)?|accelerat(?:ed|ing)|decelerat(?:ed|ing)|exit\s+rate|momentum\s+entering|backlog\s+growth)\b",
         re.IGNORECASE,
     ),
 }
@@ -574,9 +1069,8 @@ CHANNEL_SEED_PATTERNS: dict[str, re.Pattern[str]] = {
 
 def extract_driver_evidence_snippets(ex99_text: str, max_per_channel: int = 2) -> dict[str, list[str]]:
     """Extract candidate verbatim narrative sentences for each DEACS economic channel."""
-    # Focus on narrative paragraphs (first 18,000 chars, skipping short table lines)
-    narrative_Window = ex99_text[:18000]
-    sentences = re.split(r"(?<=[\.\!\?])\s+|\n+", narrative_Window)
+    narrative_window = ex99_text[:18000]
+    sentences = re.split(r"(?<=[\.\!\?])\s+|\n+", narrative_window)
     results: dict[str, list[str]] = {k: [] for k in CHANNEL_SEED_PATTERNS}
 
     for sent in sentences:
@@ -596,16 +1090,118 @@ def neuter_narrative_text(
     text: str,
     entity_aliases: tuple[str, ...] = (),
     mask_numbers: bool = True,
+    *,
+    entity_name: str = "",
+    ticker: str = "",
+    header_sample: str = "",
+    peer_gazetteer: UniverseEntityGazetteer | None = None,
 ) -> str:
-    """Deterministic Entity, Date, and Numeric Neutering (Engelberg et al., 2026)."""
-    out = text
-    for alias in sorted(set(a for a in entity_aliases if len(a) >= 2), key=len, reverse=True):
-        out = re.sub(rf"\b{re.escape(alias)}\b", "[FIRM]", out, flags=re.IGNORECASE)
-    # Mask wire city datelines and explicit dates
-    out = DATE_MDY_RE.sub("[DATE]", out)
-    out = re.sub(r"\b20[12]\d\b", "[YEAR]", out)
-    if mask_numbers:
-        out = re.sub(r"\$\s*\d[\d,]*(?:\.\d+)?\s*(?:billion|million|thousand)?", "[AMT]", out, flags=re.IGNORECASE)
-        out = re.sub(r"\b\d+(?:\.\d+)?\s*(?:%|percent|bps|basis\s+points)\b", "[PCT]", out, flags=re.IGNORECASE)
-        out = re.sub(r"\b\d[\d,]*(?:\.\d+)?\b", "[NUM]", out)
-    return out
+    """Deterministic Entity, Peer, Exec, City, Date, and Numeric Neutering (delegates to `entity_neuterer`)."""
+    return neuter_release_text(
+        text,
+        entity_name=entity_name,
+        ticker=ticker,
+        entity_aliases=entity_aliases,
+        header_sample=header_sample,
+        peer_gazetteer=peer_gazetteer,
+        mask_numbers=mask_numbers,
+    )
+
+
+@dataclass(frozen=True)
+class ParsedReleaseBundle:
+    """Unified output of parsing a Form 8-K + Exhibit 99.1 earnings release."""
+
+    item202_issue_date: date | None
+    ex99_sha256: str | None
+    ex99_dateline_date: date | None
+    table_revenue: TableRevenueExtraction | None
+    organic_or_cc_growth_pp: float | None
+    organic_or_cc_quote: str | None
+    guidance: GuidanceRangeExtraction | None
+    driver_snippets: dict[str, list[str]]
+    prose_narrative: str | None
+    neutered_narrative: str | None
+
+
+def parse_complete_8k_release(
+    raw_ex99_html: str | None,
+    *,
+    period_end: date,
+    raw_8k_html: str | None = None,
+    entity_name: str = "",
+    ticker: str = "",
+    peer_gazetteer: UniverseEntityGazetteer | None = None,
+    reference_quarterly_revenue_usd: float | None = None,
+    max_narrative_chars: int = 24000,
+) -> ParsedReleaseBundle:
+    """Single source-of-truth Form 8-K + Exhibit 99.1 parser shared across audit and async ingestion."""
+    item202_dt: date | None = None
+    if raw_8k_html:
+        txt_8k, _ = parse_html_document(raw_8k_html)
+        item202_dt = extract_item202_issue_date(txt_8k, period_end=period_end)
+
+    if not raw_ex99_html:
+        return ParsedReleaseBundle(
+            item202_issue_date=item202_dt,
+            ex99_sha256=None,
+            ex99_dateline_date=None,
+            table_revenue=None,
+            organic_or_cc_growth_pp=None,
+            organic_or_cc_quote=None,
+            guidance=None,
+            driver_snippets={},
+            prose_narrative=None,
+            neutered_narrative=None,
+        )
+
+    ex99_sha = hashlib.sha256(raw_ex99_html.encode("utf-8")).hexdigest()
+    doc = parse_html_document_structured(raw_ex99_html)
+    dateline_dt = extract_ex99_dateline_date(doc.full_text, period_end=period_end)
+    trev = extract_table_3m_revenue(doc.tables, period_end, full_text=doc.full_text)
+
+    ref_rev = reference_quarterly_revenue_usd
+    if ref_rev is None and trev is not None and trev.current_3m_revenue_usd > 0:
+        ref_rev = trev.current_3m_revenue_usd
+
+    org_pp, org_quote = extract_organic_or_cc_growth_pp(doc.prose_narrative)
+    if org_pp is None:
+        org_pp, org_quote = extract_organic_or_cc_growth_pp(doc.full_text)
+
+    guide = extract_forward_revenue_guidance(
+        doc.prose_narrative,
+        tables=doc.tables,
+        table_captions=doc.table_captions,
+        reference_quarterly_revenue_usd=ref_rev,
+    )
+    if guide is None:
+        guide = extract_forward_revenue_guidance(
+            doc.full_text,
+            tables=doc.tables,
+            table_captions=doc.table_captions,
+            reference_quarterly_revenue_usd=ref_rev,
+        )
+
+    snippets = extract_driver_evidence_snippets(doc.prose_narrative, max_per_channel=2)
+    prose_clipped = doc.prose_narrative[:max_narrative_chars]
+    neutered = neuter_release_text(
+        prose_clipped,
+        entity_name=entity_name,
+        ticker=ticker,
+        header_sample=doc.full_text[:2000],
+        peer_gazetteer=peer_gazetteer,
+        mask_numbers=True,
+    )
+
+    return ParsedReleaseBundle(
+        item202_issue_date=item202_dt,
+        ex99_sha256=ex99_sha,
+        ex99_dateline_date=dateline_dt,
+        table_revenue=trev,
+        organic_or_cc_growth_pp=org_pp,
+        organic_or_cc_quote=org_quote,
+        guidance=guide,
+        driver_snippets=snippets,
+        prose_narrative=prose_clipped,
+        neutered_narrative=neutered,
+    )

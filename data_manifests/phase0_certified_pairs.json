@@ -10,7 +10,8 @@
     "peer_driver_channels": [
       "c1_shared_end_market_demand",
       "c2_industry_pricing_capacity",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2024-07-12T23:59:59-04:00",
     "target_ticker": "UAL",
@@ -31,7 +32,8 @@
     "peer_driver_channels": [
       "c1_shared_end_market_demand",
       "c2_industry_pricing_capacity",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2024-07-12T23:59:59-04:00",
     "target_ticker": "AAL",
@@ -52,7 +54,8 @@
     "peer_driver_channels": [
       "c1_shared_end_market_demand",
       "c2_industry_pricing_capacity",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2024-07-12T23:59:59-04:00",
     "target_ticker": "LUV",
@@ -72,7 +75,8 @@
     "peer_yoy_growth_pp": 5.699,
     "peer_driver_channels": [
       "c2_industry_pricing_capacity",
-      "c3_competitive_share_shift"
+      "c3_competitive_share_shift",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2024-07-18T23:59:59-04:00",
     "target_ticker": "AAL",
@@ -92,7 +96,8 @@
     "peer_yoy_growth_pp": 5.699,
     "peer_driver_channels": [
       "c2_industry_pricing_capacity",
-      "c3_competitive_share_shift"
+      "c3_competitive_share_shift",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2024-07-18T23:59:59-04:00",
     "target_ticker": "LUV",
@@ -114,7 +119,8 @@
       "c1_shared_end_market_demand",
       "c2_industry_pricing_capacity",
       "c5_idiosyncratic_operational",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2025-01-11T23:59:59-05:00",
     "target_ticker": "UAL",
@@ -136,7 +142,8 @@
       "c1_shared_end_market_demand",
       "c2_industry_pricing_capacity",
       "c5_idiosyncratic_operational",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2025-01-11T23:59:59-05:00",
     "target_ticker": "AAL",
@@ -158,7 +165,8 @@
       "c1_shared_end_market_demand",
       "c2_industry_pricing_capacity",
       "c5_idiosyncratic_operational",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2025-01-11T23:59:59-05:00",
     "target_ticker": "LUV",
@@ -260,7 +268,8 @@
     "peer_yoy_growth_pp": 1.6682,
     "peer_driver_channels": [
       "c1_shared_end_market_demand",
-      "c2_industry_pricing_capacity"
+      "c2_industry_pricing_capacity",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2025-07-17T23:59:59-04:00",
     "target_ticker": "AAL",
@@ -280,7 +289,8 @@
     "peer_yoy_growth_pp": 1.6682,
     "peer_driver_channels": [
       "c1_shared_end_market_demand",
-      "c2_industry_pricing_capacity"
+      "c2_industry_pricing_capacity",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2025-07-17T23:59:59-04:00",
     "target_ticker": "LUV",
@@ -360,7 +370,8 @@
     "peer_yoy_growth_pp": 15.1951,
     "peer_driver_channels": [
       "c1_shared_end_market_demand",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2024-07-31T23:59:59-04:00",
     "target_ticker": "DDOG",
@@ -380,7 +391,8 @@
     "peer_yoy_growth_pp": 15.1951,
     "peer_driver_channels": [
       "c1_shared_end_market_demand",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2024-07-31T23:59:59-04:00",
     "target_ticker": "HUBS",
@@ -400,7 +412,8 @@
     "peer_yoy_growth_pp": 21.3377,
     "peer_driver_channels": [
       "c1_shared_end_market_demand",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2025-01-30T23:59:59-05:00",
     "target_ticker": "DDOG",
@@ -420,7 +433,8 @@
     "peer_yoy_growth_pp": 21.3377,
     "peer_driver_channels": [
       "c1_shared_end_market_demand",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2025-01-30T23:59:59-05:00",
     "target_ticker": "HUBS",
@@ -440,7 +454,8 @@
     "peer_yoy_growth_pp": 12.2735,
     "peer_driver_channels": [
       "c1_shared_end_market_demand",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2025-01-30T23:59:59-05:00",
     "target_ticker": "DDOG",
@@ -460,7 +475,8 @@
     "peer_yoy_growth_pp": 12.2735,
     "peer_driver_channels": [
       "c1_shared_end_market_demand",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2025-01-30T23:59:59-05:00",
     "target_ticker": "HUBS",
@@ -537,7 +553,8 @@
     "peer_yoy_growth_pp": 18.0975,
     "peer_driver_channels": [
       "c1_shared_end_market_demand",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2025-07-31T23:59:59-04:00",
     "target_ticker": "DDOG",
@@ -557,7 +574,8 @@
     "peer_yoy_growth_pp": 18.0975,
     "peer_driver_channels": [
       "c1_shared_end_market_demand",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2025-07-31T23:59:59-04:00",
     "target_ticker": "HUBS",
@@ -932,7 +950,8 @@
     "peer_yoy_growth_pp": -0.1231,
     "peer_driver_channels": [
       "c2_industry_pricing_capacity",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2024-07-30T23:59:59-04:00",
     "target_ticker": "YUM",
@@ -952,7 +971,8 @@
     "peer_yoy_growth_pp": -0.1231,
     "peer_driver_channels": [
       "c2_industry_pricing_capacity",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2024-07-30T23:59:59-04:00",
     "target_ticker": "WEN",
@@ -970,11 +990,7 @@
     "peer_cik": "0000030697",
     "peer_8k_acceptance_et": "2024-08-01T07:08:30-04:00",
     "peer_yoy_growth_pp": 1.6315,
-    "peer_driver_channels": [
-      "c3_competitive_share_shift",
-      "c4_supply_chain_input_shock",
-      "c6_inorganic_accounting_wedge"
-    ],
+    "peer_driver_channels": [],
     "forecast_freeze_tau_et": "2024-08-02T23:59:59-04:00",
     "target_ticker": "YUM",
     "target_cik": "0001041061",
@@ -1028,7 +1044,8 @@
     "peer_driver_channels": [
       "c2_industry_pricing_capacity",
       "c3_competitive_share_shift",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2025-02-11T23:59:59-05:00",
     "target_ticker": "WEN",
@@ -1217,7 +1234,8 @@
     "peer_yoy_growth_pp": -17.1505,
     "peer_driver_channels": [
       "c3_competitive_share_shift",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2024-07-30T23:59:59-04:00",
     "target_ticker": "INTC",
@@ -1296,9 +1314,6 @@
     "peer_8k_acceptance_et": "2025-01-30T16:13:45-05:00",
     "peer_yoy_growth_pp": -7.4387,
     "peer_driver_channels": [
-      "c1_shared_end_market_demand",
-      "c2_industry_pricing_capacity",
-      "c3_competitive_share_shift",
       "c4_supply_chain_input_shock"
     ],
     "forecast_freeze_tau_et": "2025-01-31T23:59:59-05:00",
@@ -1318,9 +1333,6 @@
     "peer_8k_acceptance_et": "2025-01-30T16:13:45-05:00",
     "peer_yoy_growth_pp": -7.4387,
     "peer_driver_channels": [
-      "c1_shared_end_market_demand",
-      "c2_industry_pricing_capacity",
-      "c3_competitive_share_shift",
       "c4_supply_chain_input_shock"
     ],
     "forecast_freeze_tau_et": "2025-01-31T23:59:59-05:00",
@@ -1340,7 +1352,8 @@
     "peer_8k_acceptance_et": "2025-02-04T16:17:17-05:00",
     "peer_yoy_growth_pp": 24.1569,
     "peer_driver_channels": [
-      "c1_shared_end_market_demand"
+      "c1_shared_end_market_demand",
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2025-02-05T23:59:59-05:00",
     "target_ticker": "ON",
@@ -1400,9 +1413,7 @@
     "peer_yoy_growth_pp": 0.2026,
     "peer_driver_channels": [
       "c1_shared_end_market_demand",
-      "c2_industry_pricing_capacity",
-      "c3_competitive_share_shift",
-      "c4_supply_chain_input_shock"
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2025-07-25T23:59:59-04:00",
     "target_ticker": "AMD",
@@ -1422,9 +1433,7 @@
     "peer_yoy_growth_pp": 0.2026,
     "peer_driver_channels": [
       "c1_shared_end_market_demand",
-      "c2_industry_pricing_capacity",
-      "c3_competitive_share_shift",
-      "c4_supply_chain_input_shock"
+      "c7_forward_run_rate_inflection"
     ],
     "forecast_freeze_tau_et": "2025-07-25T23:59:59-04:00",
     "target_ticker": "ON",

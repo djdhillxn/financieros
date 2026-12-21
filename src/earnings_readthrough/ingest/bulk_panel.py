@@ -49,6 +49,7 @@ class FilingIndexEntry:
     report_date: str | None
     primary_document: str
     items: str
+    matched_period_end: str | None = None
 
 
 @dataclass(frozen=True)
@@ -152,6 +153,70 @@ def merge_submission_filings(
     return merged
 
 
+def _as_date(val: Any) -> date | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, date):
+        return val
+    return date.fromisoformat(str(val)[:10])
+
+
+def match_post_period_8k_and_periodic(
+    filings: list[dict[str, Any]],
+    period_end: date,
+    max_lag_days: int = 75,
+    upper_bound_date: date | None = None,
+) -> tuple[dict[str, Any] | None, date | None, dict[str, Any] | None]:
+    """Unified post-quarter Item 2.02 8-K (with pre-announcement detection) and 10-Q/10-K matcher.
+
+    Detects early preliminary Item 2.02 pre-announcements (filed <= 18 days post-period_end and
+    >= 6 days prior to the full quarterly release, e.g., J.P. Morgan Healthcare Conference
+    preliminary releases) so the full earnings release is paired while the pre-announcement date
+    is preserved for target earliest-reveal leak prevention.
+    """
+    win_lo = period_end + timedelta(days=2)
+    win_hi = period_end + timedelta(days=max_lag_days)
+    if upper_bound_date is not None and upper_bound_date < win_hi:
+        win_hi = upper_bound_date
+
+    item202_candidates: list[dict[str, Any]] = []
+    periodic_candidates: list[dict[str, Any]] = []
+
+    for fl in filings:
+        fdate = _as_date(fl.get("filingDate"))
+        if fdate is None or not (win_lo <= fdate <= win_hi):
+            continue
+        form = str(fl.get("form") or "")
+        items_raw = fl.get("items") or []
+        items_list = items_raw if isinstance(items_raw, list) else [str(items_raw)]
+        rdate = _as_date(fl.get("reportDate"))
+
+        if form == "8-K" and any("2.02" in str(it) for it in items_list):
+            item202_candidates.append(fl)
+        elif form in {"10-Q", "10-K"} and rdate is not None and abs((rdate - period_end).days) <= 5:
+            periodic_candidates.append(fl)
+
+    item202_candidates.sort(key=lambda x: (str(x.get("acceptanceDateTime") or ""), str(x.get("filingDate") or "")))
+    periodic_candidates.sort(key=lambda x: (str(x.get("acceptanceDateTime") or ""), str(x.get("filingDate") or "")))
+
+    prelim_dt: date | None = None
+    main_8k: dict[str, Any] | None = None
+    if len(item202_candidates) == 1:
+        main_8k = item202_candidates[0]
+    elif len(item202_candidates) >= 2:
+        c0, c1 = item202_candidates[0], item202_candidates[1]
+        d0, d1 = _as_date(c0["filingDate"]), _as_date(c1["filingDate"])
+        assert d0 is not None and d1 is not None
+        if (d0 - period_end).days <= 18 and (d1 - d0).days >= 6:
+            prelim_dt = d0
+            main_8k = c1
+        else:
+            main_8k = c0
+
+    main_periodic = periodic_candidates[0] if periodic_candidates else None
+    return main_8k, prelim_dt, main_periodic
+
+
 def build_firm_quarters_for_cik(
     cik10: str,
     main_sub: dict[str, Any],
@@ -249,25 +314,7 @@ def build_firm_quarters_for_cik(
                 )
 
         # Match post-quarter Item 2.02 8-K (and detect any earlier preliminary 2.02 pre-announcement)
-        win_lo = qrec.period_end + timedelta(days=2)
-        win_hi = qrec.period_end + timedelta(days=75)
-        cand_8ks = [
-            ek
-            for ek in item202_8ks
-            if win_lo <= date.fromisoformat(ek["filingDate"]) <= win_hi
-        ]
-        prelim_dt: date | None = None
-        main_8k: dict[str, Any] | None = None
-        if len(cand_8ks) == 1:
-            main_8k = cand_8ks[0]
-        elif len(cand_8ks) >= 2:
-            c0, c1 = cand_8ks[0], cand_8ks[1]
-            d0, d1 = date.fromisoformat(c0["filingDate"]), date.fromisoformat(c1["filingDate"])
-            if (d0 - qrec.period_end).days <= 18 and (d1 - d0).days >= 6:
-                prelim_dt = d0
-                main_8k = c1
-            else:
-                main_8k = c0
+        main_8k, prelim_dt, _ = match_post_period_8k_and_periodic(item202_8ks, qrec.period_end)
 
         eight_k_acc_et_str: str | None = None
         if main_8k is not None:
@@ -290,19 +337,15 @@ def build_firm_quarters_for_cik(
                     report_date=main_8k["reportDate"] or None,
                     primary_document=main_8k["primaryDocument"],
                     items=",".join(str(x) for x in main_8k["items"]),
+                    matched_period_end=qrec.period_end.isoformat(),
                 )
 
         # Also include prior-quarter (t-1) 8-K in manifest so M1 can extract prior management guidance!
         prev_q_end = prior_known_qs[-1].period_end
-        prev_8ks = [
-            ek
-            for ek in item202_8ks
-            if prev_q_end + timedelta(days=2)
-            <= date.fromisoformat(ek["filingDate"])
-            <= min(prev_q_end + timedelta(days=75), qrec.period_end)
-        ]
-        if prev_8ks:
-            p8 = prev_8ks[-1]
+        p8, _, _ = match_post_period_8k_and_periodic(
+            item202_8ks, prev_q_end, upper_bound_date=qrec.period_end
+        )
+        if p8 is not None:
             p_acc = p8["accessionNumber"]
             if p_acc not in needed_8ks:
                 pf_dt = date.fromisoformat(p8["filingDate"])
@@ -321,6 +364,7 @@ def build_firm_quarters_for_cik(
                     report_date=p8["reportDate"] or None,
                     primary_document=p8["primaryDocument"],
                     items=",".join(str(x) for x in p8["items"]),
+                    matched_period_end=prev_q_end.isoformat(),
                 )
 
         per_fl = periodic_by_accn.get(qrec.source_accn)

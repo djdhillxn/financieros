@@ -1,34 +1,38 @@
-"""Phase 0 Live Empirical SEC EDGAR Feasibility, Clock, and Reconciliation Audit.
+"""Phase 0 Live Empirical SEC EDGAR Feasibility, Clock, Neutering, and Reconciliation Audit.
 
 Audits 20 U.S. firms across all 5 core sectors over 3 benchmark earnings seasons:
   - 2024Q2 (Historical Test window; includes the DAL -> UAL -> AAL/LUV case)
-  - 2024Q4 (Tests the 15-35 day Q4 Form 8-K vs. Form 10-K gap & FY - 9M_YTD XBRL derivation)
+  - 2024Q4 (Tests the 15-37 day Q4 Form 8-K vs. Form 10-K gap & FY - 9M_YTD XBRL derivation)
   - 2025Q2 (Strictly Post-Cutoff Prospective Holdout window: after ChronoBERT-20241231
-            and Llama-3.1-70B July-2024 pretraining cutoffs)
+            and Qwen2.5-32B Sept-2024 pretraining cutoffs)
 
-Saves auditable JSON manifests and SHA-256 document hashes under `data_manifests/`.
+Uses the unified `match_post_period_8k_and_periodic` and `parse_complete_8k_release` pipeline
+and saves auditable JSON manifests and SHA-256 document hashes under `data_manifests/`.
 """
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from datetime import date, timedelta
-import hashlib
+from datetime import date
 import json
 from pathlib import Path
+import re
 import statistics
 
 from earnings_readthrough.config import load_protocol
 from earnings_readthrough.edgar_client import PoliteEdgarClient
+from earnings_readthrough.entity_neuterer import (
+    build_universe_gazetteer,
+    extract_self_aliases_and_patterns,
+)
 from earnings_readthrough.ex99_parser import (
-    extract_driver_evidence_snippets,
-    extract_ex99_dateline_date,
-    extract_forward_revenue_guidance,
-    extract_item202_issue_date,
-    extract_organic_or_cc_growth_pp,
-    extract_table_3m_revenue,
+    parse_complete_8k_release,
     parse_html_document,
     select_earnings_exhibit_filename,
+)
+from earnings_readthrough.ingest.bulk_panel import (
+    match_post_period_8k_and_periodic,
+    merge_submission_filings,
 )
 from earnings_readthrough.pit_clock import (
     EarningsReleaseTimestamps,
@@ -109,65 +113,24 @@ class FirmQuarterAuditRow:
     forward_guidance_summary: str | None
     driver_channels_detected: list[str]
     sample_driver_quotes: dict[str, str]
+    self_brand_leaked_in_neutered: bool = False
+    prose_table_bloat_line_ratio: float | None = None
 
 
-def _find_period_filings(
-    submissions: dict,
-    period_end: date,
-) -> tuple[dict | None, date | None, dict | None]:
-    """Find the earliest post-period Item 2.02 8-K (and any earlier prelim 2.02) + matching 10-Q/10-K."""
-    recent = submissions.get("filings", {}).get("recent", {})
-    forms = recent.get("form", [])
-    n = len(forms)
-
-    item202_candidates: list[dict] = []
-    periodic_candidates: list[dict] = []
-
-    for i in range(n):
-        form = forms[i]
-        fdate = date.fromisoformat(recent["filingDate"][i])
-        if not (period_end + timedelta(days=2) <= fdate <= period_end + timedelta(days=75)):
-            continue
-        rdate_s = recent["reportDate"][i]
-        rdate = date.fromisoformat(rdate_s) if rdate_s else None
-        items_raw = recent["items"][i]
-        items_list = items_raw if isinstance(items_raw, list) else [str(items_raw)]
-
-        entry = {
-            "form": form,
-            "accessionNumber": recent["accessionNumber"][i],
-            "filingDate": fdate,
-            "acceptanceDateTime": recent["acceptanceDateTime"][i],
-            "reportDate": rdate,
-            "primaryDocument": recent["primaryDocument"][i],
-            "items": items_list,
-        }
-        if form == "8-K" and any("2.02" in str(it) for it in items_list):
-            item202_candidates.append(entry)
-        elif form in {"10-Q", "10-K"}:
-            if rdate is not None and abs((rdate - period_end).days) <= 5:
-                periodic_candidates.append(entry)
-
-    item202_candidates.sort(key=lambda x: x["acceptanceDateTime"] or x["filingDate"].isoformat())
-    periodic_candidates.sort(key=lambda x: x["acceptanceDateTime"] or x["filingDate"].isoformat())
-
-    prelim_date: date | None = None
-    main_8k: dict | None = None
-    if len(item202_candidates) == 1:
-        main_8k = item202_candidates[0]
-    elif len(item202_candidates) >= 2:
-        # Check if first 8-K was an early pre-announcement (<=18 days after q-end and >=6 days before full release)
-        first_c, second_c = item202_candidates[0], item202_candidates[1]
-        if (first_c["filingDate"] - period_end).days <= 18 and (
-            second_c["filingDate"] - first_c["filingDate"]
-        ).days >= 6:
-            prelim_date = first_c["filingDate"]
-            main_8k = second_c
-        else:
-            main_8k = first_c
-
-    main_10qk = periodic_candidates[0] if periodic_candidates else None
-    return main_8k, prelim_date, main_10qk
+def _compute_table_line_bloat_ratio(text: str | None) -> float:
+    """Fraction of lines dominated by >= 3 standalone numbers (measures accounting table bloat)."""
+    if not text:
+        return 0.0
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return 0.0
+    num_heavy = 0
+    for ln in lines:
+        num_toks = re.findall(r"\b\d[\d,]*(?:\.\d+)?\b", ln)
+        alpha_toks = re.findall(r"\b[A-Za-z]{3,}\b", ln)
+        if len(num_toks) >= 4 and len(num_toks) >= len(alpha_toks):
+            num_heavy += 1
+    return round(num_heavy / len(lines), 4)
 
 
 def run_audit() -> None:
@@ -181,15 +144,27 @@ def run_audit() -> None:
     manifest_dir = root / "data_manifests"
     manifest_dir.mkdir(parents=True, exist_ok=True)
 
+    # Pre-load submissions once to build the cross-cohort peer gazetteer
+    submissions_by_cik: dict[str, dict] = {}
+    cohort_entities: list[tuple[str, str]] = []
+    for _, ticker, cik in PHASE0_COHORT:
+        sub = client.get_submissions(cik)
+        submissions_by_cik[cik] = sub
+        cohort_entities.append((str(sub.get("name", ticker)), ticker))
+    peer_gazetteer = build_universe_gazetteer(cohort_entities)
+
     audit_rows: list[FirmQuarterAuditRow] = []
     ts_by_sector_q: dict[tuple[str, str], list[tuple[FirmQuarterAuditRow, EarningsReleaseTimestamps]]] = {}
+    raw_bloat_ratios: list[float] = []
+    prose_bloat_ratios: list[float] = []
 
     for sector, ticker, cik in PHASE0_COHORT:
-        sub = client.get_submissions(cik)
+        sub = submissions_by_cik[cik]
         cf = client.get_companyfacts(cik)
         entity_name = str(sub.get("name", ticker))
         sic_raw = sub.get("sic")
         sic_int = int(sic_raw) if (sic_raw and str(sic_raw).isdigit()) else None
+        merged_filings = merge_submission_filings(sub, [], min_filing_year=2023)
 
         q_revs = extract_quarterly_revenues(
             cf,
@@ -208,7 +183,9 @@ def run_audit() -> None:
                 print(f"[WARN] No XBRL quarter in {q_label} for {ticker} ({cik})")
                 continue
             xrec = matches[0]
-            main_8k, prelim_date, main_10qk = _find_period_filings(sub, xrec.period_end)
+            main_8k, prelim_date, main_10qk = match_post_period_8k_and_periodic(
+                merged_filings, xrec.period_end
+            )
 
             item202_dt: date | None = None
             ex99_fname: str | None = None
@@ -222,60 +199,92 @@ def run_audit() -> None:
             guide_sum: str | None = None
             driver_channels: list[str] = []
             sample_quotes: dict[str, str] = {}
+            brand_leaked = False
+            prose_bloat: float | None = None
 
             eight_k_acc_et = None
-            eight_k_fdate = None
-            eight_k_rdate = None
+            eight_k_fdate: date | None = None
+            eight_k_rdate: date | None = None
             eight_k_accn = None
 
             if main_8k is not None:
                 eight_k_accn = main_8k["accessionNumber"]
-                eight_k_fdate = main_8k["filingDate"]
-                eight_k_rdate = main_8k["reportDate"]
+                eight_k_fdate = date.fromisoformat(main_8k["filingDate"])
+                eight_k_rdate = (
+                    date.fromisoformat(main_8k["reportDate"]) if main_8k.get("reportDate") else None
+                )
                 eight_k_acc_et = parse_edgar_acceptance_et(
                     main_8k["acceptanceDateTime"], eight_k_fdate
                 )
 
-                # Fetch primary 8-K doc for Item 2.02 issue date
-                if main_8k["primaryDocument"]:
-                    raw_8k = client.get_filing_document(
-                        cik, eight_k_accn, main_8k["primaryDocument"]
-                    )
-                    txt_8k, _ = parse_html_document(raw_8k)
-                    item202_dt = extract_item202_issue_date(txt_8k, xrec.period_end)
-
-                # Fetch index.json to locate Exhibit 99.1 earnings press release
+                raw_8k = (
+                    client.get_filing_document(cik, eight_k_accn, main_8k["primaryDocument"])
+                    if main_8k.get("primaryDocument")
+                    else None
+                )
                 idx_json = client.get_filing_index_json(cik, eight_k_accn)
                 ex99_fname = select_earnings_exhibit_filename(
-                    idx_json, main_8k["primaryDocument"]
+                    idx_json, str(main_8k.get("primaryDocument") or "")
                 )
-                if ex99_fname:
-                    raw_ex99 = client.get_filing_document(cik, eight_k_accn, ex99_fname)
-                    ex99_sha = hashlib.sha256(raw_ex99.encode("utf-8")).hexdigest()
-                    txt_ex99, tbls_ex99 = parse_html_document(raw_ex99)
-                    ex99_dateline = extract_ex99_dateline_date(txt_ex99, xrec.period_end)
+                raw_ex99 = (
+                    client.get_filing_document(cik, eight_k_accn, ex99_fname)
+                    if ex99_fname
+                    else None
+                )
 
-                    trev = extract_table_3m_revenue(tbls_ex99, xrec.period_end, full_text=txt_ex99)
-                    if trev is not None:
-                        tbl_rev_usd = trev.current_3m_revenue_usd
-                        tbl_yoy_pp = trev.yoy_growth_pp
-                        if xrec.revenue_usd > 0:
-                            tbl_diff_pct = round(
-                                100.0 * abs(tbl_rev_usd - xrec.revenue_usd) / xrec.revenue_usd,
-                                4,
-                            )
+                parsed = parse_complete_8k_release(
+                    raw_ex99,
+                    period_end=xrec.period_end,
+                    raw_8k_html=raw_8k,
+                    entity_name=entity_name,
+                    ticker=ticker,
+                    peer_gazetteer=peer_gazetteer,
+                    reference_quarterly_revenue_usd=xrec.revenue_usd,
+                )
+                item202_dt = parsed.item202_issue_date
+                ex99_sha = parsed.ex99_sha256
+                ex99_dateline = parsed.ex99_dateline_date
 
-                    org_pp, _ = extract_organic_or_cc_growth_pp(txt_ex99)
-                    g_ext = extract_forward_revenue_guidance(txt_ex99)
-                    if g_ext is not None:
-                        has_guide = True
-                        guide_sum = f"{g_ext.basis}: [{g_ext.low}, {g_ext.high}] {g_ext.unit}"
+                if raw_ex99:
+                    raw_full_txt, _ = parse_html_document(raw_ex99)
+                    raw_bloat_ratios.append(_compute_table_line_bloat_ratio(raw_full_txt[:24000]))
+                    prose_bloat = _compute_table_line_bloat_ratio(parsed.prose_narrative)
+                    prose_bloat_ratios.append(prose_bloat)
 
-                    snippets = extract_driver_evidence_snippets(txt_ex99, max_per_channel=1)
-                    driver_channels = sorted(snippets.keys())
-                    sample_quotes = {k: v[0][:240] for k, v in snippets.items()}
+                if parsed.table_revenue is not None:
+                    tbl_rev_usd = parsed.table_revenue.current_3m_revenue_usd
+                    tbl_yoy_pp = parsed.table_revenue.yoy_growth_pp
+                    if xrec.revenue_usd > 0:
+                        tbl_diff_pct = round(
+                            100.0 * abs(tbl_rev_usd - xrec.revenue_usd) / xrec.revenue_usd,
+                            4,
+                        )
 
-            ten_qk_fdate = main_10qk["filingDate"] if main_10qk else xrec.first_filed_date
+                org_pp = parsed.organic_or_cc_growth_pp
+                if parsed.guidance is not None:
+                    g_ext = parsed.guidance
+                    has_guide = True
+                    guide_sum = f"{g_ext.basis}: [{g_ext.low}, {g_ext.high}] {g_ext.unit}"
+
+                driver_channels = sorted(parsed.driver_snippets.keys())
+                sample_quotes = {k: v[0][:240] for k, v in parsed.driver_snippets.items() if v}
+
+                if parsed.neutered_narrative:
+                    # Verify none of the issuer's self-brand patterns survived neutering
+                    # (evaluated after removing protected phrases like 'United States')
+                    check_txt = parsed.neutered_narrative
+                    for keep in ("United States", "United Kingdom", "North American", "Latin American", "South American"):
+                        check_txt = re.sub(re.escape(keep), "", check_txt, flags=re.IGNORECASE)
+                    pats, _ = extract_self_aliases_and_patterns(
+                        entity_name=entity_name,
+                        ticker=ticker,
+                        header_sample=parsed.prose_narrative or "",
+                    )
+                    brand_leaked = any(bool(p.search(check_txt)) for p in pats)
+
+            ten_qk_fdate = (
+                date.fromisoformat(main_10qk["filingDate"]) if main_10qk else xrec.first_filed_date
+            )
             ten_qk_acc_et = (
                 parse_edgar_acceptance_et(main_10qk["acceptanceDateTime"], ten_qk_fdate)
                 if main_10qk
@@ -336,6 +345,8 @@ def run_audit() -> None:
                 forward_guidance_summary=guide_sum,
                 driver_channels_detected=driver_channels,
                 sample_driver_quotes=sample_quotes,
+                self_brand_leaked_in_neutered=brand_leaked,
+                prose_table_bloat_line_ratio=prose_bloat,
             )
             audit_rows.append(row)
             ts_by_sector_q.setdefault((sector, q_label), []).append((row, ev_ts))
@@ -392,7 +403,6 @@ def run_audit() -> None:
                     bucket = res.reason.split("_")[0] if "lead" not in res.reason else res.reason.rsplit("_", 1)[0]
                     rejected_reasons[bucket] = rejected_reasons.get(bucket, 0) + 1
 
-    # Aggregate Phase 0 feasibility metrics
     with_8k = [r for r in audit_rows if r.eight_k_accession is not None]
     with_ex99 = [r for r in with_8k if r.ex99_filename is not None]
     with_tbl = [r for r in with_ex99 if r.table_vs_xbrl_diff_pct is not None]
@@ -419,10 +429,24 @@ def run_audit() -> None:
         "ex99_press_release_coverage_count": len(with_ex99),
         "ex99_table_parsed_count": len(with_tbl),
         "ex99_table_within_0p5pct_of_xbrl_count": len(exact_reconciled),
-        "ex99_table_reconciliation_rate": round(
-            len(exact_reconciled) / len(with_tbl), 4
-        )
+        "ex99_table_reconciliation_rate": round(len(exact_reconciled) / len(with_tbl), 4)
         if with_tbl
+        else 0.0,
+        "forward_next_quarter_guidance_count": sum(1 for r in with_ex99 if r.has_forward_guidance),
+        "organic_or_constant_currency_count": sum(
+            1 for r in with_ex99 if r.organic_or_cc_growth_pp is not None
+        ),
+        "self_brand_leak_count_in_neutered": sum(
+            1 for r in with_ex99 if r.self_brand_leaked_in_neutered
+        ),
+        "mean_raw_table_bloat_line_ratio": round(statistics.mean(raw_bloat_ratios), 4)
+        if raw_bloat_ratios
+        else 0.0,
+        "mean_prose_table_bloat_line_ratio": round(statistics.mean(prose_bloat_ratios), 4)
+        if prose_bloat_ratios
+        else 0.0,
+        "max_prose_table_bloat_line_ratio": round(max(prose_bloat_ratios), 4)
+        if prose_bloat_ratios
         else 0.0,
         "median_q2_8k_to_10q_lag_days": statistics.median(q2_lags) if q2_lags else None,
         "max_q2_8k_to_10q_lag_days": max(q2_lags) if q2_lags else None,

@@ -9,14 +9,18 @@ import unittest
 
 from earnings_readthrough.config import load_protocol
 from earnings_readthrough.deacs_schema import ChannelAttribution, ReleaseAttributionBundle
+from earnings_readthrough.entity_neuterer import build_universe_gazetteer, neuter_release_text
 from earnings_readthrough.ex99_parser import (
     extract_ex99_dateline_date,
     extract_forward_revenue_guidance,
     extract_item202_issue_date,
+    extract_organic_or_cc_growth_pp,
     extract_table_3m_revenue,
     neuter_narrative_text,
     parse_html_document,
+    parse_html_document_structured,
 )
+from earnings_readthrough.ingest.async_filings import _resolve_8k_period_end_anchor
 from earnings_readthrough.pit_clock import (
     EarningsReleaseTimestamps,
     end_of_day_et,
@@ -288,6 +292,169 @@ class PointInTimeInvarianceTests(unittest.TestCase):
         ).validate_span_faithfulness(tex)
         self.assertEqual(bundle.channels["c1_shared_end_market_demand"].direction, 1)
         self.assertEqual(bundle.channels["c3_competitive_share_shift"].direction, 0)
+
+    def test_phase_a_entity_neuterer_brands_apostrophes_tickers_execs_cities_and_peers(self) -> None:
+        gaz = build_universe_gazetteer(
+            [
+                ("MICROSOFT CORP", "MSFT"),
+                ("DELTA AIR LINES, INC.", "DAL"),
+                ("CHIPOTLE MEXICAN GRILL INC", "CMG"),
+            ]
+        )
+        # 1) United Airlines masks "United" & "United Airlines" while keeping "United States" intact
+        ual_txt = (
+            "CHICAGO, July 17, 2024 -- United Airlines (UAL) reported strong demand across the United States "
+            "after a CrowdStrike outage impacted rival Delta Air Lines, said CEO Scott Kirby. "
+            "Contact media.relations@united.com or visit ir.united.com."
+        )
+        n_ual = neuter_release_text(
+            ual_txt,
+            entity_name="United Airlines Holdings, Inc.",
+            ticker="UAL",
+            peer_gazetteer=gaz,
+            mask_numbers=True,
+        )
+        self.assertIn("United States", n_ual)
+        self.assertNotIn("United Airlines", n_ual)
+        self.assertNotIn("UAL", n_ual)
+        self.assertNotIn("Delta", n_ual)
+        self.assertNotIn("CrowdStrike", n_ual)
+        self.assertNotIn("Scott Kirby", n_ual)
+        self.assertNotIn("CHICAGO", n_ual)
+        self.assertNotIn("united.com", n_ual)
+        self.assertIn("[OTHER_FIRM]", n_ual)
+        self.assertIn("[EXEC]", n_ual)
+        self.assertIn("[CITY]", n_ual)
+
+        # 2) Ambiguous English-word tickers ("ON", "NOW") never corrupt lowercase/uppercase prose words
+        on_txt = (
+            "SCOTTSDALE, Ariz., – July 29, 2024 – onsemi (the “Company”) (Nasdaq: ON) reported results "
+            "on a GAAP basis. We now expect demand to stabilize on improved inventory."
+        )
+        n_on = neuter_release_text(on_txt, entity_name="ON SEMICONDUCTOR CORP", ticker="ON")
+        self.assertNotIn("onsemi", n_on.lower())
+        self.assertNotIn("Nasdaq: ON", n_on)
+        self.assertIn("on a GAAP basis", n_on)
+        self.assertIn("We now expect", n_on)
+
+        # 3) SEC apostrophe-stripped names ("MCDONALDS CORP") match "McDonald's" and "McDonald’s"
+        mcd_txt = "McDonald's and McDonald’s reported global results."
+        n_mcd = neuter_release_text(mcd_txt, entity_name="MCDONALDS CORP", ticker="MCD")
+        self.assertNotIn("McDonald", n_mcd)
+
+    def test_phase_a_prose_vs_table_separation_keeps_bullet_tables_strips_accounting_grids(self) -> None:
+        raw_html = """
+        <html><body>
+          <table><tr><td>•</td><td>Revenue grew 20% year-over-year driven by enterprise cloud adoption and strong renewal rates.</td></tr></table>
+          <p>Management highlighted broad end-market demand recovery across North America and Europe throughout the quarter.</p>
+          <table>
+            <tr><th>(In millions)</th><th>2024</th><th>2023</th></tr>
+            <tr><td>Revenue</td><td>1,735.2</td><td>2,094.4</td></tr>
+            <tr><td>Cost of revenue</td><td>951.2</td><td>1,101.0</td></tr>
+            <tr><td>Gross profit</td><td>784.0</td><td>993.4</td></tr>
+            <tr><td>Operating income</td><td>388.5</td><td>674.1</td></tr>
+          </table>
+        </body></html>
+        """
+        doc = parse_html_document_structured(raw_html)
+        self.assertIn("enterprise cloud adoption", doc.prose_narrative)
+        self.assertNotIn("2,094.4", doc.prose_narrative)
+        self.assertEqual(len(doc.tables), 2)
+
+    def test_phase_a_guidance_commas_multiline_tables_and_full_year_rejection(self) -> None:
+        # 1) Multi-line Q3 bullet followed immediately by Full-Year bullet (Datadog/HubSpot layout)
+        ddog_txt = (
+            "•Third Quarter 2024 Outlook:\n"
+            "◦Revenue between $660 million and $664 million.\n"
+            "•Full Year 2024 Outlook:\n"
+            "◦Revenue between $2.62 billion and $2.63 billion.\n"
+        )
+        g_ddog = extract_forward_revenue_guidance(ddog_txt, reference_quarterly_revenue_usd=645_300_000.0)
+        self.assertIsNotNone(g_ddog)
+        assert g_ddog is not None
+        self.assertEqual(g_ddog.midpoint, 662_000_000.0)
+
+        # 2) Release with ONLY Full-Year revenue guidance must return None (zero false-positive leakage!)
+        fy_only_txt = (
+            "•Full Year 2024 Outlook:\n"
+            "◦Total revenue is expected to be in the range of $2,570.0 million to $2,580.0 million.\n"
+        )
+        self.assertIsNone(
+            extract_forward_revenue_guidance(fy_only_txt, reference_quarterly_revenue_usd=637_200_000.0)
+        )
+
+        # 3) HTML guidance tables with commas ($1,700 to $1,800 million) and YoY % (Up 2% - 4%)
+        on_tbl = [
+            ["Total GAAP", "Special Items", "Non-GAAP"],
+            ["Revenue", "$1,700 to $1,800 million", "-", "$1,700 to $1,800 million"],
+            ["Gross Margin", "44.3% to 46.3%", "0.1%", "44.4% to 46.4%"],
+        ]
+        g_on = extract_forward_revenue_guidance(
+            "",
+            tables=[on_tbl],
+            table_captions=["The following table outlines projected third quarter 2024 GAAP and non-GAAP outlook:"],
+            reference_quarterly_revenue_usd=1_735_200_000.0,
+        )
+        self.assertIsNotNone(g_on)
+        assert g_on is not None
+        self.assertEqual(g_on.midpoint, 1_750_000_000.0)
+
+        dal_tbl = [["3Q24 Forecast"], ["Total Revenue YoY", "Up 2% - 4%"], ["Operating Margin", "11% - 13%"]]
+        g_dal = extract_forward_revenue_guidance("", tables=[dal_tbl], table_captions=[""])
+        self.assertIsNotNone(g_dal)
+        assert g_dal is not None
+        self.assertEqual(g_dal.unit, "pct")
+        self.assertEqual(g_dal.midpoint, 3.0)
+
+    def test_phase_a_organic_and_constant_currency_patterns_and_q4_year_fallback(self) -> None:
+        self.assertEqual(
+            extract_organic_or_cc_growth_pp(
+                "Revenue was $64.7 billion and increased 15% (up 16% in constant currency)."
+            )[0],
+            16.0,
+        )
+        self.assertEqual(
+            extract_organic_or_cc_growth_pp(
+                "Total revenues of $2,627 million in Q2 2024, representing 22% year-over-year growth, 22.5% in constant currency."
+            )[0],
+            22.5,
+        )
+        self.assertEqual(
+            extract_organic_or_cc_growth_pp(
+                "Net sales of $4.120 billion during the second quarter, growing 14.5 percent on a reported basis, "
+                "16.1 percent on an operational basis, and 14.7 percent on an organic basis."
+            )[0],
+            14.7,
+        )
+        # Disqualify full-year organic guidance and systemwide sales
+        self.assertIsNone(
+            extract_organic_or_cc_growth_pp(
+                "We now expect full year 2024 organic net sales growth to be in the range of 9.0% to 10.0%."
+            )[0]
+        )
+
+        # Q4 table year fallback when approximate filing-derived anchor lands in Jan 2025 on a 2024|2023 Q4 table
+        q4_tbl = [
+            ["(In millions)", "Three Months Ended December 31,", "Year Ended December 31,"],
+            ["", "2023", "2024", "2023", "2024"],
+            ["Total revenues", "14,000", "15,400", "56,000", "61,400"],
+            ["Operating income", "1,400", "1,800", "5,100", "6,200"],
+        ]
+        trev_q4 = extract_table_3m_revenue([q4_tbl], date(2025, 1, 8))
+        self.assertIsNotNone(trev_q4)
+        assert trev_q4 is not None
+        self.assertEqual(trev_q4.current_3m_revenue_usd, 15_400_000_000.0)
+        self.assertEqual(trev_q4.prior_year_3m_revenue_usd, 14_000_000_000.0)
+
+        # _resolve_8k_period_end_anchor honors exact matched_period_end and shifts Feb filings into prior year
+        self.assertEqual(
+            _resolve_8k_period_end_anchor({"matched_period_end": "2024-12-31"}, date(2025, 2, 14)),
+            date(2024, 12, 31),
+        )
+        self.assertEqual(
+            _resolve_8k_period_end_anchor({}, date(2025, 2, 14)).year,
+            2024,
+        )
 
 
 if __name__ == "__main__":

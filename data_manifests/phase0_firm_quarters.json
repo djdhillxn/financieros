@@ -30,18 +30,22 @@
     "ex99_table_yoy_pp": 6.9329,
     "table_vs_xbrl_diff_pct": 0.0,
     "organic_or_cc_growth_pp": null,
-    "has_forward_guidance": false,
-    "forward_guidance_summary": null,
+    "has_forward_guidance": true,
+    "forward_guidance_summary": "yoy_pct_range: [2.0, 4.0] pct",
     "driver_channels_detected": [
       "c1_shared_end_market_demand",
       "c2_industry_pricing_capacity",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "\u201cPeak summer travel demand remains strong and Delta is delivering",
       "c2_industry_pricing_capacity": "September quarter capacity growth of 5 to 6 percent and revenue growth of 2 to 4 percent, with sequential improvement in unit revenue",
-      "c6_inorganic_accounting_wedge": "\u2022 Adjusted fuel price of $2.64 per gallon increased 5 percent year-over-year with a refinery benefit of 6\u00a2 per gallon"
-    }
+      "c6_inorganic_accounting_wedge": "\u2022 Adjusted fuel price of $2.64 per gallon increased 5 percent year-over-year with a refinery benefit of 6\u00a2 per gallon",
+      "c7_forward_run_rate_inflection": "and we return to a normal cadence of retiring aircraft, Delta\u2019s capacity growth is decelerating into the second half."
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "airlines_transport",
@@ -74,20 +78,24 @@
     "ex99_table_yoy_pp": 9.3932,
     "table_vs_xbrl_diff_pct": 0.0,
     "organic_or_cc_growth_pp": null,
-    "has_forward_guidance": false,
-    "forward_guidance_summary": null,
+    "has_forward_guidance": true,
+    "forward_guidance_summary": "yoy_pct_range: [7.0, 9.0] pct",
     "driver_channels_detected": [
       "c1_shared_end_market_demand",
       "c2_industry_pricing_capacity",
       "c5_idiosyncratic_operational",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "\u201cAs we move into 2025, we expect strong demand for travel to",
       "c2_industry_pricing_capacity": "we expect March quarter adjusted revenue to be 7 to 9 percent higher than 2024 on growth in capacity and unit revenue.\"",
-      "c5_idiosyncratic_operational": "10 percent growth year-over-year compared to a normalized 2024 earnings per share baseline, excluding the 45-cent impact of the CrowdStrike-caused",
-      "c6_inorganic_accounting_wedge": "\u2022 Adjusted fuel price of $2.34 per gallon decreased 22 percent year-over-year with a refinery loss of 4\u00a2 per gallon"
-    }
+      "c5_idiosyncratic_operational": "impact of the CrowdStrike-caused outage in 2024",
+      "c6_inorganic_accounting_wedge": "\u2022 Adjusted fuel price of $2.34 per gallon decreased 22 percent year-over-year with a refinery loss of 4\u00a2 per gallon",
+      "c7_forward_run_rate_inflection": "trends accelerated through the quarter,\u201d said Glen Hauenstein, Delta's president."
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "airlines_transport",
@@ -120,8 +128,8 @@
     "ex99_table_yoy_pp": -0.06,
     "table_vs_xbrl_diff_pct": 0.0,
     "organic_or_cc_growth_pp": null,
-    "has_forward_guidance": false,
-    "forward_guidance_summary": null,
+    "has_forward_guidance": true,
+    "forward_guidance_summary": "yoy_pct_range: [0.0, 4.0] pct",
     "driver_channels_detected": [
       "c1_shared_end_market_demand",
       "c2_industry_pricing_capacity",
@@ -131,7 +139,9 @@
       "c1_shared_end_market_demand": "Through the quarter, demand trends stabilized at levels that are flat to last year and we continued",
       "c2_industry_pricing_capacity": "up 4 percent compared to the prior year, with unit revenue trends expected to improve through the second half of the year as we continue",
       "c6_inorganic_accounting_wedge": "\u2022 Adjusted fuel price of $2.26 per gallon decreased 14 percent year-over-year with a refinery loss of 1\u00a2 per gallon"
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0047
   },
   {
     "sector": "airlines_transport",
@@ -168,12 +178,16 @@
     "forward_guidance_summary": null,
     "driver_channels_detected": [
       "c2_industry_pricing_capacity",
-      "c3_competitive_share_shift"
+      "c3_competitive_share_shift",
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
       "c2_industry_pricing_capacity": "2Q pre-tax margin expected to be among industry leaders, despite excess industry capacity in the domestic market",
-      "c3_competitive_share_shift": "United's key revenue diversity advantages \u2013 Premium revenue, Basic Economy revenue and market share shift among domestic road warriors \u2013 gained additional momentum in 2Q"
-    }
+      "c3_competitive_share_shift": "United's key revenue diversity advantages \u2013 Premium revenue, Basic Economy revenue and market share shift among domestic road warriors \u2013 gained additional momentum in 2Q",
+      "c7_forward_run_rate_inflection": "Sees mid-August as inflection point when industry-wide oversupply eases and United is best positioned to benefit"
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "airlines_transport",
@@ -215,7 +229,9 @@
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "Sees robust demand in the first quarter 2025 as industry transformation is well underway",
       "c2_industry_pricing_capacity": "\u2022TRASM up 1.6% compared to fourth-quarter 2023."
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "airlines_transport",
@@ -252,12 +268,16 @@
     "forward_guidance_summary": null,
     "driver_channels_detected": [
       "c1_shared_end_market_demand",
-      "c2_industry_pricing_capacity"
+      "c2_industry_pricing_capacity",
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "United Airlines Reports Second-Quarter Profit, Sees Third-Quarter Positive Inflection in Both Supply and Demand",
-      "c2_industry_pricing_capacity": "\u2022TRASM down 4.0% compared to second-quarter 2024."
-    }
+      "c2_industry_pricing_capacity": "\u2022TRASM down 4.0% compared to second-quarter 2024.",
+      "c7_forward_run_rate_inflection": "United Airlines Reports Second-Quarter Profit, Sees Third-Quarter Positive Inflection in Both Supply and Demand"
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "airlines_transport",
@@ -299,7 +319,9 @@
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "\u201cAmerican has a fleet, network and product built to deliver results, but during the second quarter, we did not perform to our initial expectations due to our prior sales and distribution strategy and an imbalance of domestic supply and dema",
       "c5_idiosyncratic_operational": "American quickly rebounded from the technology outage that impacted businesses worldwide on July 19."
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "airlines_transport",
@@ -341,7 +363,9 @@
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "This revenue performance was driven by the actions the airline took to adjust capacity, combined with continued demand strength.",
       "c2_industry_pricing_capacity": "Total unit revenue inflected positive in the quarter, up 2.0% versus 2023."
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "airlines_transport",
@@ -383,7 +407,9 @@
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "\u201cAmerican delivered record revenue in an evolving demand environment in the second quarter thanks to the hard work and dedication of our team,\u201d said American\u2019s CEO Robert Isom.",
       "c2_industry_pricing_capacity": "All international entities delivered positive unit revenue growth year over year, with Atlantic passenger unit revenue up 5%."
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "airlines_transport",
@@ -420,12 +446,16 @@
     "forward_guidance_summary": null,
     "driver_channels_detected": [
       "c1_shared_end_market_demand",
-      "c2_industry_pricing_capacity"
+      "c2_industry_pricing_capacity",
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "The Company's second quarter 2024 unit revenue declined 3.8 percent relative to second quarter 2023, driven primarily by industry-wide domestic capacity growth outpacing demand.",
-      "c2_industry_pricing_capacity": "The Company's second quarter 2024 unit revenue declined 3.8 percent relative to second quarter 2023, driven primarily by industry-wide domestic capacity growth outpacing demand."
-    }
+      "c2_industry_pricing_capacity": "The Company's second quarter 2024 unit revenue declined 3.8 percent relative to second quarter 2023, driven primarily by industry-wide domestic capacity growth outpacing demand.",
+      "c7_forward_run_rate_inflection": "As such, the Company expects unit revenue to inflect positively by fourth quarter 2024, on a year-over-year basis."
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0488
   },
   {
     "sector": "airlines_transport",
@@ -462,12 +492,16 @@
     "forward_guidance_summary": null,
     "driver_channels_detected": [
       "c1_shared_end_market_demand",
-      "c4_supply_chain_input_shock"
+      "c4_supply_chain_input_shock",
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "While we still have much work to do, we are pleased that the improvements from our tactical initiatives are materializing faster than expected, and our progress continues to be further supported by a constructive demand environment and indu",
-      "c4_supply_chain_input_shock": "The Company is urgently working to accelerate and exceed the $500 million cost initiative announced at its 2024 Investor Day to help mitigate cost inflation by minimizing hiring, optimizing scheduling efficiency, capitalizing on supply chai"
-    }
+      "c4_supply_chain_input_shock": "The Company is urgently working to accelerate and exceed the $500 million cost initiative announced at its 2024 Investor Day to help mitigate cost inflation by minimizing hiring, optimizing scheduling efficiency, capitalizing on supply chai",
+      "c7_forward_run_rate_inflection": "\u2022Announced a $750 million accelerated share repurchase program (\"ASR\") under the Company's $2.5 billion share repurchase authorization"
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0519
   },
   {
     "sector": "airlines_transport",
@@ -505,13 +539,15 @@
     "driver_channels_detected": [
       "c1_shared_end_market_demand",
       "c2_industry_pricing_capacity",
-      "c5_idiosyncratic_operational"
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "\u2022While early, recent industry demand shows signs of improvement off of depressed second quarter 2025 levels, which combined with moderated capacity across the industry and Southwest-specific initiatives, creates a constructive backdrop for ",
       "c2_industry_pricing_capacity": "Domestic leisure travel stabilized during second quarter 2025, with recent trends showing signs of improvement, and the Company once again outperformed its large industry peers on domestic unit revenue.",
-      "c5_idiosyncratic_operational": "Third quarter 2024 RASM included approximately one point of positive year-over-year impact from the CrowdStrike industry event."
-    }
+      "c7_forward_run_rate_inflection": "\u2022Completed the September 2024 $2.5 billion share repurchase authorization in second quarter 2025, repurchasing the remaining $1.5 billion through an accelerated share repurchase program."
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "semis_hardware",
@@ -553,7 +589,9 @@
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "\u2022Market demand for semiconductors, particularly in the industrial and automotive markets, and customer demand that differs from forecasts;",
       "c4_supply_chain_input_shock": "\u2022Changes in tax law and accounting standards that impact the tax rate applicable to us, the jurisdictions in which profits are determined to be earned and taxed, adverse resolution of tax audits, increases in tariff rates, and the ability t"
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "semis_hardware",
@@ -595,7 +633,9 @@
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "\u2022Market demand for semiconductors, particularly in the industrial and automotive markets, and customer demand that differs from forecasts;",
       "c4_supply_chain_input_shock": "\u2022Changes in tax law and accounting standards that impact the tax rate applicable to us, the jurisdictions in which profits are determined to be earned and taxed, adverse resolution of tax audits, increases in tariff rates, and the ability t"
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "semis_hardware",
@@ -637,7 +677,9 @@
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "\u2022Market demand for semiconductors, particularly in the industrial and automotive markets, and customer demand that differs from forecasts;",
       "c4_supply_chain_input_shock": "\u2022Changes in tax law and accounting standards that impact the tax rate applicable to us, the jurisdictions in which profits are determined to be earned and taxed, adverse resolution of tax audits, increases in tariff rates, and the ability t"
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "semis_hardware",
@@ -673,17 +715,15 @@
     "has_forward_guidance": true,
     "forward_guidance_summary": "dollar_range: [12500000000.0, 13500000000.0] USD",
     "driver_channels_detected": [
-      "c1_shared_end_market_demand",
-      "c2_industry_pricing_capacity",
-      "c3_competitive_share_shift",
-      "c4_supply_chain_input_shock"
+      "c4_supply_chain_input_shock",
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
-      "c1_shared_end_market_demand": "\u25aamacroeconomic conditions and geopolitical tensions and conflicts, including geopolitical and trade tensions between the US and China, the impacts of Russia's war on Ukraine, tensions and conflict affecting Israel and the Middle East, and r",
-      "c2_industry_pricing_capacity": "\u25aasupply expectations, including regarding constraints, limitations, pricing, and industry shortages;",
-      "c3_competitive_share_shift": "\u25aaour anticipated growth, future market share, and trends in our businesses and operations;",
-      "c4_supply_chain_input_shock": "In addition, Intel continues to sustain investments to build a resilient and sustainable semiconductor supply chain in the United States and around the world."
-    }
+      "c4_supply_chain_input_shock": "In addition, Intel continues to sustain investments to build a resilient and sustainable semiconductor supply chain in the United States and around the world.",
+      "c7_forward_run_rate_inflection": "Second-half trends are more challenging than we previously expected, and we are leveraging our new operating model to take decisive actions that will improve operating and capital efficiencies while accelerating our IDM 2.0 transformation,\u201d"
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "semis_hardware",
@@ -719,17 +759,13 @@
     "has_forward_guidance": true,
     "forward_guidance_summary": "dollar_range: [11700000000.0, 12700000000.0] USD",
     "driver_channels_detected": [
-      "c1_shared_end_market_demand",
-      "c2_industry_pricing_capacity",
-      "c3_competitive_share_shift",
       "c4_supply_chain_input_shock"
     ],
     "sample_driver_quotes": {
-      "c1_shared_end_market_demand": "\u25aachanges in demand for our products and the margins we are able to make on them;",
-      "c2_industry_pricing_capacity": "\u25aasupply expectations, including regarding constraints, limitations, pricing, and industry shortages;",
-      "c3_competitive_share_shift": "\u25aaour anticipated growth, future market share, and trends in our businesses and operations;",
       "c4_supply_chain_input_shock": "In October 2022, Intel announced an internal foundry operating model, which took effect in the first quarter of 2024 and created a foundry relationship between its Intel Products business (collectively CCG, DCAI and NEX) and its Intel Found"
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "semis_hardware",
@@ -766,16 +802,14 @@
     "forward_guidance_summary": "dollar_range: [12600000000.0, 13600000000.0] USD",
     "driver_channels_detected": [
       "c1_shared_end_market_demand",
-      "c2_industry_pricing_capacity",
-      "c3_competitive_share_shift",
-      "c4_supply_chain_input_shock"
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "\u201cOur results reflect solid demand across our business and good execution on our priorities,\u201d said David Zinsner, Intel CFO.",
-      "c2_industry_pricing_capacity": "\u25aasupply expectations, including regarding constraints, limitations, pricing, and industry shortages;",
-      "c3_competitive_share_shift": "\u25aaour anticipated growth, future market share, customer demand, and trends in our businesses and operations;",
-      "c4_supply_chain_input_shock": "\u25aaour complex global supply chain supporting our manufacturing facilities and incorporating external foundries, including from disruptions, delays, trade tensions and conflicts, or shortages;"
-    }
+      "c7_forward_run_rate_inflection": "Intel also recognized approximately $800 million of non-cash impairment and accelerated depreciation charges related to excess tools with no identified re-use and approximately $200 million of one-time period costs in the second quarter of "
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "semis_hardware",
@@ -811,11 +845,15 @@
     "has_forward_guidance": true,
     "forward_guidance_summary": "dollar_plus_minus: [6400000000.0, 7000000000.0] USD",
     "driver_channels_detected": [
-      "c1_shared_end_market_demand"
+      "c1_shared_end_market_demand",
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
-      "c1_shared_end_market_demand": "\u201cOur AI business continued accelerating and we are well positioned to deliver strong revenue growth in the second half of the year led by demand for Instinct, EPYC and Ryzen processors."
-    }
+      "c1_shared_end_market_demand": "\u201cOur AI business continued accelerating and we are well positioned to deliver strong revenue growth in the second half of the year led by demand for Instinct, EPYC and Ryzen processors.",
+      "c7_forward_run_rate_inflection": "\u201cOur AI business continued accelerating and we are well positioned to deliver strong revenue growth in the second half of the year led by demand for Instinct, EPYC and Ryzen processors."
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "semis_hardware",
@@ -851,11 +889,15 @@
     "has_forward_guidance": true,
     "forward_guidance_summary": "dollar_plus_minus: [6800000000.0, 7400000000.0] USD",
     "driver_channels_detected": [
-      "c1_shared_end_market_demand"
+      "c1_shared_end_market_demand",
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
-      "c1_shared_end_market_demand": "Looking into 2025, we see clear opportunities for continued growth based on the strength of our product portfolio and growing demand for high-performance and adaptive computing.\u201d"
-    }
+      "c1_shared_end_market_demand": "Looking into 2025, we see clear opportunities for continued growth based on the strength of our product portfolio and growing demand for high-performance and adaptive computing.\u201d",
+      "c7_forward_run_rate_inflection": "\u201cData Center segment annual revenue nearly doubled as EPYC processor adoption accelerated and we delivered more than $5 billion of AMD Instinct accelerator revenue."
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "semis_hardware",
@@ -895,7 +937,9 @@
     ],
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "\u201cWe are seeing robust demand across our computing and AI product portfolio and are well positioned to deliver significant growth in the second half of the year, driven by the ramp of our AMD Instinct MI350 series accelerators and ongoing EP"
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "semis_hardware",
@@ -928,16 +972,20 @@
     "ex99_table_yoy_pp": -17.1505,
     "table_vs_xbrl_diff_pct": 0.0,
     "organic_or_cc_growth_pp": null,
-    "has_forward_guidance": false,
-    "forward_guidance_summary": null,
+    "has_forward_guidance": true,
+    "forward_guidance_summary": "dollar_range: [1700000000.0, 1800000000.0] USD",
     "driver_channels_detected": [
       "c3_competitive_share_shift",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
       "c3_competitive_share_shift": "\u201cWe remain dedicated to driving growth through market share gains, doubling down on investments in strategic markets,",
-      "c6_inorganic_accounting_wedge": "Third party acquisition and divestiture-relate"
-    }
+      "c6_inorganic_accounting_wedge": "acquisition and divestiture-related costs, tax impact of these items and certain other non-recurring items, as necessary.",
+      "c7_forward_run_rate_inflection": "With a focus on automotive and industrial end-markets, the company is accelerating change in megatrends such as vehicle"
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "semis_hardware",
@@ -970,14 +1018,18 @@
     "ex99_table_yoy_pp": -14.6474,
     "table_vs_xbrl_diff_pct": 0.0,
     "organic_or_cc_growth_pp": null,
-    "has_forward_guidance": false,
-    "forward_guidance_summary": null,
+    "has_forward_guidance": true,
+    "forward_guidance_summary": "dollar_range: [1350000000.0, 1450000000.0] USD",
     "driver_channels_detected": [
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
-      "c6_inorganic_accounting_wedge": "Payments for acquisition of property, plant and equipment"
-    }
+      "c6_inorganic_accounting_wedge": "and divestiture-related costs, tax impact of these items, and certain other non-recurring items, as necessary.",
+      "c7_forward_run_rate_inflection": "With a focus on automotive and industrial end-markets, the company is accelerating change in megatrends such as vehicle electrification and safety, sustainable energy grids, industrial automation, and 5G and cloud infrastructure."
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "semis_hardware",
@@ -1010,14 +1062,18 @@
     "ex99_table_yoy_pp": -15.3585,
     "table_vs_xbrl_diff_pct": 0.0,
     "organic_or_cc_growth_pp": null,
-    "has_forward_guidance": false,
-    "forward_guidance_summary": null,
+    "has_forward_guidance": true,
+    "forward_guidance_summary": "dollar_range: [1465000000.0, 1565000000.0] USD",
     "driver_channels_detected": [
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
-      "c6_inorganic_accounting_wedge": "Payments for acquisition of property, plant, and equipment"
-    }
+      "c6_inorganic_accounting_wedge": "benefits, third party acquisition and divestiture-related costs, tax impact of these items and certain other non-recurring items, as necessary.",
+      "c7_forward_run_rate_inflection": "With a focus on automotive and industrial end-markets, the company is accelerating change in megatrends such as vehicle electrification and safety, sustainable energy grids, industrial automation, and 5G"
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "enterprise_software",
@@ -1049,7 +1105,7 @@
     "ex99_table_revenue_usd": 2627000000.0,
     "ex99_table_yoy_pp": 22.186,
     "table_vs_xbrl_diff_pct": 0.0,
-    "organic_or_cc_growth_pp": null,
+    "organic_or_cc_growth_pp": 22.5,
     "has_forward_guidance": false,
     "forward_guidance_summary": null,
     "driver_channels_detected": [
@@ -1059,7 +1115,9 @@
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "Also in the space, ServiceNow and BT Group announced a multi-year agreement to transform the customer experience at BT Group, and recently, ServiceNow and Bell Canada announced an industry-first collaboration to expand Bell\u2019s use of the Now",
       "c6_inorganic_accounting_wedge": "\u2022Subscription revenues of $2,542 million in Q2 2024, representing 23% year-over-year growth, 23% in constant currency"
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "enterprise_software",
@@ -1091,17 +1149,21 @@
     "ex99_table_revenue_usd": 2957000000.0,
     "ex99_table_yoy_pp": 21.3377,
     "table_vs_xbrl_diff_pct": 0.0,
-    "organic_or_cc_growth_pp": null,
+    "organic_or_cc_growth_pp": 21.0,
     "has_forward_guidance": false,
     "forward_guidance_summary": null,
     "driver_channels_detected": [
       "c1_shared_end_market_demand",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "\u25e6ServiceNow and Google Cloud will broaden their partnership to launch ServiceNow on Google Cloud Marketplace and Google Distributed Cloud, as well as integrate ServiceNow Workflow Data Fabric and cross-enterprise workflows with Google Cloud",
-      "c6_inorganic_accounting_wedge": "\u2022Subscription revenues of $2,866 million in Q4 2024, representing 21% year-over-year growth, 21% in constant currency"
-    }
+      "c6_inorganic_accounting_wedge": "\u2022Subscription revenues of $2,866 million in Q4 2024, representing 21% year-over-year growth, 21% in constant currency",
+      "c7_forward_run_rate_inflection": "For instance, we will include our new AI Agents in our Pro Plus and Enterprise Plus SKUs, forgoing upfront incremental new subscriptions to instead drive accelerated adoption and monetize increasing usage over time."
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "enterprise_software",
@@ -1133,7 +1195,7 @@
     "ex99_table_revenue_usd": 3215000000.0,
     "ex99_table_yoy_pp": 22.3829,
     "table_vs_xbrl_diff_pct": 0.0,
-    "organic_or_cc_growth_pp": null,
+    "organic_or_cc_growth_pp": 21.5,
     "has_forward_guidance": false,
     "forward_guidance_summary": null,
     "driver_channels_detected": [
@@ -1141,7 +1203,9 @@
     ],
     "sample_driver_quotes": {
       "c6_inorganic_accounting_wedge": "\u2022Subscription revenues of $3,113 million in Q2 2025, representing 22.5% year-over-year growth, 21.5% in constant currency"
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "enterprise_software",
@@ -1173,17 +1237,21 @@
     "ex99_table_revenue_usd": 64727000000.0,
     "ex99_table_yoy_pp": 15.1951,
     "table_vs_xbrl_diff_pct": 0.0,
-    "organic_or_cc_growth_pp": null,
+    "organic_or_cc_growth_pp": 16.0,
     "has_forward_guidance": false,
     "forward_guidance_summary": null,
     "driver_channels_detected": [
       "c1_shared_end_market_demand",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "\u201cWe closed out our fiscal year with a solid quarter, highlighted by record bookings and Microsoft Cloud quarterly revenue of $36.8 billion, up 21% (up 22% in constant currency) year-over-year,\u201d said Amy Hood, executive vice president and ch",
-      "c6_inorganic_accounting_wedge": "Revenue was $64.7 billion and increased 15% (up 16% in constant currency)"
-    }
+      "c6_inorganic_accounting_wedge": "Revenue was $64.7 billion and increased 15% (up 16% in constant currency)",
+      "c7_forward_run_rate_inflection": "Here are the major product releases and other highlights for the quarter, organized by product categories, to help illustrate how we are accelerating innovation across our businesses while expanding our market opportunities."
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "enterprise_software",
@@ -1215,17 +1283,21 @@
     "ex99_table_revenue_usd": 69632000000.0,
     "ex99_table_yoy_pp": 12.2735,
     "table_vs_xbrl_diff_pct": 0.0,
-    "organic_or_cc_growth_pp": null,
+    "organic_or_cc_growth_pp": 13.0,
     "has_forward_guidance": false,
     "forward_guidance_summary": null,
     "driver_channels_detected": [
       "c1_shared_end_market_demand",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "Search and news advertising revenue excluding traffic acquisition costs increased 21% (up 20% in constant currency)",
-      "c6_inorganic_accounting_wedge": "Operating income was $31.7 billion and increased 17% (up 16% in constant currency)"
-    }
+      "c6_inorganic_accounting_wedge": "Operating income was $31.7 billion and increased 17% (up 16% in constant currency)",
+      "c7_forward_run_rate_inflection": "Here are the major product releases and other highlights for the quarter, organized by product categories, to help illustrate how we are accelerating innovation across our businesses while expanding our market opportunities."
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "enterprise_software",
@@ -1257,17 +1329,21 @@
     "ex99_table_revenue_usd": 76441000000.0,
     "ex99_table_yoy_pp": 18.0975,
     "table_vs_xbrl_diff_pct": 0.0,
-    "organic_or_cc_growth_pp": null,
+    "organic_or_cc_growth_pp": 17.0,
     "has_forward_guidance": false,
     "forward_guidance_summary": null,
     "driver_channels_detected": [
       "c1_shared_end_market_demand",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "Search and news advertising revenue excluding traffic acquisition costs increased 21% (up 20% in constant currency)",
-      "c6_inorganic_accounting_wedge": "Revenue was $76.4 billion and increased 18% (up 17% in constant currency)"
-    }
+      "c6_inorganic_accounting_wedge": "Revenue was $76.4 billion and increased 18% (up 17% in constant currency)",
+      "c7_forward_run_rate_inflection": "Here are the major product releases and other highlights for the quarter, organized by product categories, to help illustrate how we are accelerating innovation across our businesses while expanding our market opportunities."
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "enterprise_software",
@@ -1300,10 +1376,12 @@
     "ex99_table_yoy_pp": 26.6594,
     "table_vs_xbrl_diff_pct": 0.0,
     "organic_or_cc_growth_pp": null,
-    "has_forward_guidance": false,
-    "forward_guidance_summary": null,
+    "has_forward_guidance": true,
+    "forward_guidance_summary": "dollar_range: [660000000.0, 664000000.0] USD",
     "driver_channels_detected": [],
-    "sample_driver_quotes": {}
+    "sample_driver_quotes": {},
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0185
   },
   {
     "sector": "enterprise_software",
@@ -1336,10 +1414,12 @@
     "ex99_table_yoy_pp": 25.1129,
     "table_vs_xbrl_diff_pct": 0.0,
     "organic_or_cc_growth_pp": null,
-    "has_forward_guidance": false,
-    "forward_guidance_summary": null,
+    "has_forward_guidance": true,
+    "forward_guidance_summary": "dollar_range: [737000000.0, 741000000.0] USD",
     "driver_channels_detected": [],
-    "sample_driver_quotes": {}
+    "sample_driver_quotes": {},
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0185
   },
   {
     "sector": "enterprise_software",
@@ -1372,10 +1452,12 @@
     "ex99_table_yoy_pp": 28.1244,
     "table_vs_xbrl_diff_pct": 0.0,
     "organic_or_cc_growth_pp": null,
-    "has_forward_guidance": false,
-    "forward_guidance_summary": null,
+    "has_forward_guidance": true,
+    "forward_guidance_summary": "dollar_range: [847000000.0, 851000000.0] USD",
     "driver_channels_detected": [],
-    "sample_driver_quotes": {}
+    "sample_driver_quotes": {},
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0185
   },
   {
     "sector": "enterprise_software",
@@ -1408,14 +1490,16 @@
     "ex99_table_yoy_pp": 20.4279,
     "table_vs_xbrl_diff_pct": 0.0,
     "organic_or_cc_growth_pp": null,
-    "has_forward_guidance": false,
-    "forward_guidance_summary": null,
+    "has_forward_guidance": true,
+    "forward_guidance_summary": "dollar_range: [646000000.0, 647000000.0] USD",
     "driver_channels_detected": [
       "c6_inorganic_accounting_wedge"
     ],
     "sample_driver_quotes": {
       "c6_inorganic_accounting_wedge": "Foreign exchange rates are expected to have a neutral impact to third quarter 2024 revenue growth(1)."
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0074
   },
   {
     "sector": "enterprise_software",
@@ -1447,15 +1531,17 @@
     "ex99_table_revenue_usd": 703172000.0,
     "ex99_table_yoy_pp": 20.8378,
     "table_vs_xbrl_diff_pct": 0.0009,
-    "organic_or_cc_growth_pp": null,
-    "has_forward_guidance": false,
-    "forward_guidance_summary": null,
+    "organic_or_cc_growth_pp": 20.0,
+    "has_forward_guidance": true,
+    "forward_guidance_summary": "dollar_range: [697000000.0, 699000000.0] USD",
     "driver_channels_detected": [
       "c6_inorganic_accounting_wedge"
     ],
     "sample_driver_quotes": {
       "c6_inorganic_accounting_wedge": "Total revenue was $703.2 million, up 21% on an as-reported basis and 20% in constant currency compared to Q4'23."
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0063
   },
   {
     "sector": "enterprise_software",
@@ -1487,15 +1573,17 @@
     "ex99_table_revenue_usd": 760866000.0,
     "ex99_table_yoy_pp": 19.4021,
     "table_vs_xbrl_diff_pct": 0.0,
-    "organic_or_cc_growth_pp": null,
-    "has_forward_guidance": false,
-    "forward_guidance_summary": null,
+    "organic_or_cc_growth_pp": 18.0,
+    "has_forward_guidance": true,
+    "forward_guidance_summary": "dollar_range: [785000000.0, 787000000.0] USD",
     "driver_channels_detected": [
       "c6_inorganic_accounting_wedge"
     ],
     "sample_driver_quotes": {
       "c6_inorganic_accounting_wedge": "Total revenue was $760.9 million, up 19% on an as-reported basis and 18% in constant currency compared to Q2'24."
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0077
   },
   {
     "sector": "retail_consumer",
@@ -1535,7 +1623,9 @@
     ],
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "\"The second quarter was outstanding as successful brand marketing, including the return of Chicken Al Pastor, drove strong demand to our restaurants."
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "retail_consumer",
@@ -1571,7 +1661,9 @@
     "has_forward_guidance": false,
     "forward_guidance_summary": null,
     "driver_channels_detected": [],
-    "sample_driver_quotes": {}
+    "sample_driver_quotes": {},
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "retail_consumer",
@@ -1607,7 +1699,9 @@
     "has_forward_guidance": false,
     "forward_guidance_summary": null,
     "driver_channels_detected": [],
-    "sample_driver_quotes": {}
+    "sample_driver_quotes": {},
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "retail_consumer",
@@ -1639,17 +1733,21 @@
     "ex99_table_revenue_usd": 6490000000.0,
     "ex99_table_yoy_pp": -0.1231,
     "table_vs_xbrl_diff_pct": 0.0,
-    "organic_or_cc_growth_pp": null,
+    "organic_or_cc_growth_pp": 1.0,
     "has_forward_guidance": false,
     "forward_guidance_summary": null,
     "driver_channels_detected": [
       "c2_industry_pricing_capacity",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
       "c2_industry_pricing_capacity": "Comparable sales are driven by changes in guest counts and average check, the latter of which is affected by changes in pricing and product mix.",
-      "c6_inorganic_accounting_wedge": "Constant currency results exclude the effects of foreign currency translation and are calculated by translating current year results at prior year average exchange rates."
-    }
+      "c6_inorganic_accounting_wedge": "Constant currency results exclude the effects of foreign currency translation and are calculated by translating current year results at prior year average exchange rates.",
+      "c7_forward_run_rate_inflection": "\u201cWe are confident that Accelerating the Arches is the right playbook for our business and as consumers are more discriminating with their spend, we are focused on the outstanding execution of delivering reliable, everyday value and accelera"
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "retail_consumer",
@@ -1681,19 +1779,23 @@
     "ex99_table_revenue_usd": 6388000000.0,
     "ex99_table_yoy_pp": -0.281,
     "table_vs_xbrl_diff_pct": 0.0,
-    "organic_or_cc_growth_pp": null,
+    "organic_or_cc_growth_pp": 2.0,
     "has_forward_guidance": false,
     "forward_guidance_summary": null,
     "driver_channels_detected": [
       "c2_industry_pricing_capacity",
       "c3_competitive_share_shift",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
       "c2_industry_pricing_capacity": "Comparable sales are driven by changes in guest counts and average check, the latter of which is affected by changes in pricing and product mix.",
       "c3_competitive_share_shift": "\u201cAccelerating the Arches continues to be the right strategy as we focus on growing market share,\u201d said Chairman and CEO Chris Kempczinski.",
-      "c6_inorganic_accounting_wedge": "\u2022Net pre-tax gains of $71 million, or $0.07 per share, for the quarter and net pre-tax charges of $70 million, or $0.08 per share, for the year, primarily consisted of property sale gains, transaction costs and non-cash impairment charges a"
-    }
+      "c6_inorganic_accounting_wedge": "\u2022Net pre-tax gains of $71 million, or $0.07 per share, for the quarter and net pre-tax charges of $70 million, or $0.08 per share, for the year, primarily consisted of property sale gains, transaction costs and non-cash impairment charges a",
+      "c7_forward_run_rate_inflection": "\u201cAccelerating the Arches continues to be the right strategy as we focus on growing market share,\u201d said Chairman and CEO Chris Kempczinski."
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "retail_consumer",
@@ -1725,17 +1827,21 @@
     "ex99_table_revenue_usd": 6843000000.0,
     "ex99_table_yoy_pp": 5.4391,
     "table_vs_xbrl_diff_pct": 0.0,
-    "organic_or_cc_growth_pp": null,
+    "organic_or_cc_growth_pp": 4.0,
     "has_forward_guidance": false,
     "forward_guidance_summary": null,
     "driver_channels_detected": [
       "c2_industry_pricing_capacity",
-      "c6_inorganic_accounting_wedge"
+      "c6_inorganic_accounting_wedge",
+      "c7_forward_run_rate_inflection"
     ],
     "sample_driver_quotes": {
       "c2_industry_pricing_capacity": "Comparable sales are driven by changes in guest counts and average check, the latter of which is affected by changes in pricing and product mix.",
-      "c6_inorganic_accounting_wedge": "Constant currency results exclude the effects of foreign currency translation and are calculated by translating current year results at prior year average exchange rates."
-    }
+      "c6_inorganic_accounting_wedge": "Constant currency results exclude the effects of foreign currency translation and are calculated by translating current year results at prior year average exchange rates.",
+      "c7_forward_run_rate_inflection": "Results included pre-tax charges of $43 million primarily related to restructuring charges associated with Accelerating the Organization."
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "retail_consumer",
@@ -1775,7 +1881,9 @@
     ],
     "sample_driver_quotes": {
       "c6_inorganic_accounting_wedge": "Worldwide system sales, excluding foreign currency translation, grew 3% including a 1% same-store sales decline."
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0645
   },
   {
     "sector": "retail_consumer",
@@ -1815,7 +1923,9 @@
     ],
     "sample_driver_quotes": {
       "c6_inorganic_accounting_wedge": "Full-Year GAAP Operating Profit of 4% and Core Operating Profit Growth Excluding 53rd Week of 8%"
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0775
   },
   {
     "sector": "retail_consumer",
@@ -1857,7 +1967,9 @@
     "sample_driver_quotes": {
       "c4_supply_chain_input_shock": "During his time at Yum!, Chris has been instrumental in driving bold actions including transforming the digital and technology organization, launching Byte by Yum!, centralizing Yum!'s global supply chain, and driving ideation for new, bold",
       "c6_inorganic_accounting_wedge": "\u2022Worldwide system sales grew 4%, excluding foreign currency translation, led by Taco Bell at 6% and KFC at 5%."
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0833
   },
   {
     "sector": "retail_consumer",
@@ -1892,16 +2004,10 @@
     "organic_or_cc_growth_pp": null,
     "has_forward_guidance": false,
     "forward_guidance_summary": null,
-    "driver_channels_detected": [
-      "c3_competitive_share_shift",
-      "c4_supply_chain_input_shock",
-      "c6_inorganic_accounting_wedge"
-    ],
-    "sample_driver_quotes": {
-      "c3_competitive_share_shift": "intellectual property; (9) food safety events or health concerns involving the Company\u2019s products; (10) our ability to deliver accelerated global sales growth and achieve or maintain market share across our dayparts; (11) the",
-      "c4_supply_chain_input_shock": "Company\u2019s independent supply chain purchasing co-op; (17) the impact of increased labor costs or labor shortages; (18) the continued succession and retention of key personnel and the",
-      "c6_inorganic_accounting_wedge": "on a constant currency basis and include sales by both Company-operated and franchise restaurants."
-    }
+    "driver_channels_detected": [],
+    "sample_driver_quotes": {},
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "retail_consumer",
@@ -1936,16 +2042,10 @@
     "organic_or_cc_growth_pp": null,
     "has_forward_guidance": false,
     "forward_guidance_summary": null,
-    "driver_channels_detected": [
-      "c3_competitive_share_shift",
-      "c4_supply_chain_input_shock",
-      "c6_inorganic_accounting_wedge"
-    ],
-    "sample_driver_quotes": {
-      "c3_competitive_share_shift": "market share across our dayparts; (10) the Company\u2019s ability to achieve its growth strategy through new restaurant development; (11) the Company\u2019s ability to effectively manage the acquisition and disposition of restaurants or",
-      "c4_supply_chain_input_shock": "associated with the Company\u2019s independent supply chain purchasing co-op; (16) the impact of increased labor costs or labor shortages; (17) the continued succession and retention of key personnel",
-      "c6_inorganic_accounting_wedge": "on a constant currency basis and include sales by both Company-operated and franchise restaurants."
-    }
+    "driver_channels_detected": [],
+    "sample_driver_quotes": {},
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "retail_consumer",
@@ -1982,16 +2082,14 @@
     "forward_guidance_summary": null,
     "driver_channels_detected": [
       "c1_shared_end_market_demand",
-      "c3_competitive_share_shift",
-      "c4_supply_chain_input_shock",
       "c6_inorganic_accounting_wedge"
     ],
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "traffic, partially offset by labor efficiencies and an increase in average check.",
-      "c3_competitive_share_shift": "(7) the Company\u2019s ability to protect its intellectual property; (8) food safety events or health concerns involving the Company\u2019s products; (9) our ability to deliver global sales growth and maintain or grow market share",
-      "c4_supply_chain_input_shock": "Company\u2019s independent supply chain purchasing co-op; (16) the impact of increased labor costs or labor shortages; (17) the continued succession and retention of key personnel and the",
       "c6_inorganic_accounting_wedge": "calculated on a constant currency basis and include sales by both Company-operated and franchise restaurants."
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "medtech_industrials",
@@ -2023,7 +2121,7 @@
     "ex99_table_revenue_usd": 10377000000.0,
     "ex99_table_yoy_pp": 3.9988,
     "table_vs_xbrl_diff_pct": 0.0,
-    "organic_or_cc_growth_pp": null,
+    "organic_or_cc_growth_pp": 9.3,
     "has_forward_guidance": false,
     "forward_guidance_summary": null,
     "driver_channels_detected": [
@@ -2035,7 +2133,9 @@
       "c1_shared_end_market_demand": "Management further believes that measuring sales growth rates on an organic basis excluding COVID-19 tests is an appropriate way for investors to best understand underlying base business performance as the COVID-19 pandemic has shifted to a",
       "c3_competitive_share_shift": "reflect continued market share gains in the infant formula business.",
       "c6_inorganic_accounting_wedge": "Management believes that measuring sales growth rates on an organic basis, which excludes the impact of foreign exchange, the impact of discontinuing the ZonePerfect\u00ae product line in the Nutrition business, and the impact of the acquisition"
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "medtech_industrials",
@@ -2067,7 +2167,7 @@
     "ex99_table_revenue_usd": 10974000000.0,
     "ex99_table_yoy_pp": 7.1575,
     "table_vs_xbrl_diff_pct": 0.0,
-    "organic_or_cc_growth_pp": null,
+    "organic_or_cc_growth_pp": 8.8,
     "has_forward_guidance": false,
     "forward_guidance_summary": null,
     "driver_channels_detected": [
@@ -2079,7 +2179,9 @@
       "c1_shared_end_market_demand": "Management further believes that measuring sales growth rates on an organic basis excluding COVID-19 tests is an appropriate way for investors to best understand underlying base business performance in 2024, as the COVID-19 pandemic has shi",
       "c3_competitive_share_shift": "reflect continued market share gains in the infant formula business.",
       "c6_inorganic_accounting_wedge": "Management believes that measuring sales growth rates on an organic basis, which excludes the impact of foreign exchange and the impact of discontinuing the ZonePerfect\u00ae product line in the Nutrition business, is an appropriate way for inve"
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "medtech_industrials",
@@ -2111,7 +2213,7 @@
     "ex99_table_revenue_usd": 11142000000.0,
     "ex99_table_yoy_pp": 7.3721,
     "table_vs_xbrl_diff_pct": 0.0,
-    "organic_or_cc_growth_pp": null,
+    "organic_or_cc_growth_pp": 6.9,
     "has_forward_guidance": false,
     "forward_guidance_summary": null,
     "driver_channels_detected": [
@@ -2121,7 +2223,9 @@
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "Management further believes that measuring sales growth rates on an organic basis excluding COVID-19 tests is an appropriate way for investors to best understand the underlying performance of the company as the demand for COVID-19 tests has",
       "c6_inorganic_accounting_wedge": "Management believes that measuring sales growth rates on an organic basis, which excludes the impact of foreign exchange and the impact of discontinuing the ZonePerfect\u00ae product line in the Nutrition business, is an appropriate way for inve"
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "medtech_industrials",
@@ -2161,7 +2265,9 @@
     ],
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "The higher second quarter revenue was driven by growth in da Vinci procedure volume and an increase in the installed base of systems."
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "medtech_industrials",
@@ -2201,7 +2307,9 @@
     ],
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "The higher fourth quarter revenue was driven by growth in da Vinci procedure volume and an increase in the installed base of systems."
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "medtech_industrials",
@@ -2241,7 +2349,9 @@
     ],
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "The higher second quarter revenue was driven by growth in da Vinci procedure volume, higher da Vinci system placements, and an increase in the installed base of systems."
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "medtech_industrials",
@@ -2273,15 +2383,17 @@
     "ex99_table_revenue_usd": 4120000000.0,
     "ex99_table_yoy_pp": 14.4762,
     "table_vs_xbrl_diff_pct": 0.0,
-    "organic_or_cc_growth_pp": null,
-    "has_forward_guidance": false,
-    "forward_guidance_summary": null,
+    "organic_or_cc_growth_pp": 14.7,
+    "has_forward_guidance": true,
+    "forward_guidance_summary": "yoy_pct_range: [13.0, 15.0] pct",
     "driver_channels_detected": [
       "c6_inorganic_accounting_wedge"
     ],
     "sample_driver_quotes": {
       "c6_inorganic_accounting_wedge": "Operational net sales growth excludes the impact of foreign currency fluctuations."
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0132
   },
   {
     "sector": "medtech_industrials",
@@ -2313,15 +2425,17 @@
     "ex99_table_revenue_usd": 4561000000.0,
     "ex99_table_yoy_pp": 22.443,
     "table_vs_xbrl_diff_pct": 0.0,
-    "organic_or_cc_growth_pp": null,
-    "has_forward_guidance": false,
-    "forward_guidance_summary": null,
+    "organic_or_cc_growth_pp": 19.5,
+    "has_forward_guidance": true,
+    "forward_guidance_summary": "yoy_pct_range: [17.0, 19.0] pct",
     "driver_channels_detected": [
       "c6_inorganic_accounting_wedge"
     ],
     "sample_driver_quotes": {
       "c6_inorganic_accounting_wedge": "\u2022Completed the acquisition of Axonics, Inc., an innovative medical technology company focused on the development and commercialization of differentiated devices for the treatment of urinary and bowel dysfunction."
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0125
   },
   {
     "sector": "medtech_industrials",
@@ -2353,15 +2467,17 @@
     "ex99_table_revenue_usd": 5061000000.0,
     "ex99_table_yoy_pp": 22.8398,
     "table_vs_xbrl_diff_pct": 0.0,
-    "organic_or_cc_growth_pp": null,
-    "has_forward_guidance": false,
-    "forward_guidance_summary": null,
+    "organic_or_cc_growth_pp": 17.4,
+    "has_forward_guidance": true,
+    "forward_guidance_summary": "yoy_pct_range: [17.0, 19.0] pct",
     "driver_channels_detected": [
       "c6_inorganic_accounting_wedge"
     ],
     "sample_driver_quotes": {
       "c6_inorganic_accounting_wedge": "\u2022Completed the acquisition of Intera Oncology\u00ae Inc., a medical device company that provides the Intera 3000 Hepatic Artery Infusion Pump and floxuridine, a chemotherapy drug."
-    }
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0139
   },
   {
     "sector": "medtech_industrials",
@@ -2406,8 +2522,10 @@
       "c1_shared_end_market_demand": "Based on our year-to-date performance and our positive outlook related to sustained procedural volumes and a healthy demand for our capital products, we now expect full year 2024 organic net sales growth(2) to be in the range of 9.0% to 10.",
       "c2_industry_pricing_capacity": "Based on our year-to-date performance and our positive outlook related to sustained procedural volumes and a healthy demand for our capital products, we now expect full year 2024 organic net sales growth(2) to be in the range of 9.0% to 10.",
       "c5_idiosyncratic_operational": "Reported net earnings include certain items, such as charges for acquisition and integration-related activities, the amortization of purchased intangible assets, structural optimization and other special charges (including asset write-offs ",
-      "c6_inorganic_accounting_wedge": "Reported Foreign Currency Exchange Constant Currency Acquisitions / Divestitures Organic"
-    }
+      "c6_inorganic_accounting_wedge": "Consolidated net sales of $5.4 billion increased 8.5% in the quarter and 9.4% in constant currency."
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "medtech_industrials",
@@ -2450,8 +2568,10 @@
     "sample_driver_quotes": {
       "c1_shared_end_market_demand": "We conduct our annual goodwill impairment tests during the fourth quarter and recorded a goodwill impairment charge of $273 million for the Spine reporting unit which was primarily driven by a decrease in future product demand due to the co",
       "c5_idiosyncratic_operational": "Reported net earnings include certain items, such as charges for acquisition and integration-related activities, the amortization of purchased intangible assets, structural optimization and other special charges, goodwill and other impairme",
-      "c6_inorganic_accounting_wedge": "Reported Foreign Currency Exchange Constant Currency Acquisitions / Divestitures Organic"
-    }
+      "c6_inorganic_accounting_wedge": "Consolidated net sales of $6.4 billion and $22.6 billion increased 10.7% in the quarter, 11.2% in constant currency, and increased 10.2% in the full year, 10.7% in constant currency."
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   },
   {
     "sector": "medtech_industrials",
@@ -2498,7 +2618,9 @@
       "c2_industry_pricing_capacity": "Our updated sales guidance includes a modestly favorable pricing impact.",
       "c4_supply_chain_input_shock": "This estimate reflects the latest updates since the date of our last earnings press release, including a reduction in bilateral United States and China tariffs as well as the recent announcement of the proposed tariff framework between the ",
       "c5_idiosyncratic_operational": "Reported net earnings include certain items, such as charges for acquisition and integration-related activities, the amortization of purchased intangible assets, structural optimization and other special charges, goodwill and other impairme",
-      "c6_inorganic_accounting_wedge": "Reported Foreign Currency Exchange Constant Currency Acquisitions / Divestitures Organic"
-    }
+      "c6_inorganic_accounting_wedge": "Consolidated net sales of $6.0 billion increased 11.1% in the quarter and 10.3% in constant currency."
+    },
+    "self_brand_leaked_in_neutered": false,
+    "prose_table_bloat_line_ratio": 0.0
   }
 ]

@@ -25,7 +25,7 @@ from earnings_readthrough.deacs_schema import (
     ChannelAttribution,
     ReleaseAttributionBundle,
 )
-from earnings_readthrough.ex99_parser import neuter_narrative_text
+from earnings_readthrough.entity_neuterer import UniverseEntityGazetteer, neuter_release_text
 
 TEACHER_SYSTEM_PROMPT = """You are a precise financial economics annotation engine.
 Read the de-identified quarterly earnings press release excerpt below and extract ONLY explicit,
@@ -66,8 +66,9 @@ def prepare_teacher_input_text(
     ticker: str = "",
     neuter_entities: bool = True,
     max_chars: int = 14000,
+    peer_gazetteer: UniverseEntityGazetteer | None = None,
 ) -> str:
-    """Prepare narrative excerpt for the Teacher (de-identifying company/dates while preserving directional prose)."""
+    """Prepare narrative excerpt for the Teacher (de-identifying company/peers/execs/cities/dates while preserving directional prose)."""
     clipped = (clean_narrative or "")[:max_chars]
     # Trim boilerplate Forward-Looking Statements / Safe Harbor tail if it starts early
     m_safe = re.search(
@@ -80,11 +81,15 @@ def prepare_teacher_input_text(
 
     if not neuter_entities:
         return clipped
-    short_name = entity_name.split(",")[0].replace("Inc.", "").replace("Corp.", "").strip()
-    aliases = tuple(a for a in (entity_name, short_name, ticker) if len(a) >= 2)
-    # Mask company identifiers & calendar dates so Teacher cannot recall historical firm outcomes;
-    # retain directional prose so verbatim evidence quotes match cleanly!
-    return neuter_narrative_text(clipped, entity_aliases=aliases, mask_numbers=False)
+    # Mask company identifiers, peers, execs, wire cities & calendar dates so Teacher cannot recall
+    # historical firm outcomes; retain directional prose & numbers so verbatim quotes match cleanly!
+    return neuter_release_text(
+        clipped,
+        entity_name=entity_name,
+        ticker=ticker,
+        peer_gazetteer=peer_gazetteer,
+        mask_numbers=False,
+    )
 
 
 def parse_and_verify_teacher_json(

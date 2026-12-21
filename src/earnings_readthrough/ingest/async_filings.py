@@ -1,35 +1,31 @@
 """Checkpointed Async SEC EDGAR Downloader & On-the-Fly Parser (`10-K Item 1` + `8-K EX-99.1`).
 
 Engineered specifically for Google Colab + Google Drive:
-  - Enforces a strict token-bucket rate limit (default 8.0 req/sec) with polite SEC User-Agent.
-  - Parses HTML in memory immediately upon download (extracting 10-K Item 1 prose or 8-K
-    3-month revenue tables, datelines, organic bridges, forward guidance, and neutered text),
-    discarding bulky raw HTML styling tags so 30,000 filings compress into ~350 MB total.
-  - Flushes numbered Zstd Parquet checkpoint shards (`shard_00000.parquet`, ...) atomically
-    to Google Drive every N filings (default 500). If a Colab session ever disconnects,
-    re-running automatically skips all completed accessions and resumes instantly.
+  - Enforces a strict token-bucket rate limit (default 8.0 req/sec) with polite SEC User-Agent
+    and exponential cool-down backoff on HTTP 403/429/5xx responses.
+  - Parses HTML in memory immediately upon download via `parse_complete_8k_release` (extracting
+    10-K Item 1 prose or 8-K 3-month revenue tables, datelines, organic/CC bridges, forward
+    next-quarter guidance, table-stripped prose narratives, and universe-neutered text),
+    discarding bulky raw HTML styling tags so 30,000 filings compress into ~320 MB total.
+  - Tracks `fetch_status` in Zstd Parquet checkpoint shards (`shard_00000.parquet`, ...):
+    permanent states (`"ok"`, `"no_ex99_in_index"`, `"http_404"`) are skipped on resume, whereas
+    `"http_transient_error"` rows are automatically retried so network blips never poison shards.
 """
 
 from __future__ import annotations
 
 import asyncio
-from datetime import date
-import hashlib
+from datetime import date, timedelta
 import json
+import math
 from pathlib import Path
 import time
 from typing import Any
 
 from earnings_readthrough.edgar_client import DEFAULT_USER_AGENT
+from earnings_readthrough.entity_neuterer import build_universe_gazetteer
 from earnings_readthrough.ex99_parser import (
-    extract_driver_evidence_snippets,
-    extract_ex99_dateline_date,
-    extract_forward_revenue_guidance,
-    extract_item202_issue_date,
-    extract_organic_or_cc_growth_pp,
-    extract_table_3m_revenue,
-    neuter_narrative_text,
-    parse_html_document,
+    parse_complete_8k_release,
     select_earnings_exhibit_filename,
 )
 from earnings_readthrough.ingest.item1_parser import extract_10k_item1_from_html
@@ -57,34 +53,58 @@ async def _fetch_url_text(
     url: str,
     limiter: AsyncRateLimiter,
     max_retries: int = 4,
-) -> str | None:
+) -> tuple[str | None, str]:
+    """Fetch URL with polite rate limiting; returns `(body_text_or_none, fetch_status)`."""
+    last_status = "http_transient_error"
     for attempt in range(max_retries):
         await limiter.acquire()
         try:
             async with session.get(url) as resp:
                 if resp.status == 200:
                     raw = await resp.read()
-                    return raw.decode("utf-8", errors="ignore")
+                    return raw.decode("utf-8", errors="ignore"), "ok"
                 if resp.status == 404:
-                    return None
-                if resp.status in {429, 500, 502, 503, 504}:
-                    await asyncio.sleep(2.0 * (2**attempt))
+                    return None, "http_404"
+                if resp.status in {403, 429}:
+                    # SEC fair-access rate-limit cool-down
+                    await asyncio.sleep(5.0 * (2**attempt))
+                    last_status = "http_transient_error"
                     continue
-                return None
+                if resp.status in {500, 502, 503, 504}:
+                    await asyncio.sleep(2.0 * (2**attempt))
+                    last_status = "http_transient_error"
+                    continue
+                return None, f"http_{resp.status}"
         except Exception:
+            last_status = "http_transient_error"
             await asyncio.sleep(1.5 * (2**attempt))
-    return None
+    return None, last_status
 
 
 def _load_completed_accessions(shard_dir: Path) -> tuple[set[str], int]:
+    """Load non-transiently completed accession numbers so failed HTTP rows retry on resume."""
     import pandas as pd
 
     shard_dir.mkdir(parents=True, exist_ok=True)
     shards = sorted(shard_dir.glob("shard_*.parquet"))
     done: set[str] = set()
+    retried: set[str] = set()
+
     for sp in shards:
-        df_s = pd.read_parquet(sp, columns=["accession_number"])
-        done.update(df_s["accession_number"].astype(str).tolist())
+        df_s = pd.read_parquet(sp)
+        has_status = "fetch_status" in df_s.columns
+        for row in df_s.itertuples(index=False):
+            accn = str(getattr(row, "accession_number"))
+            status = str(getattr(row, "fetch_status")) if has_status else "ok"
+            if status == "http_transient_error":
+                if accn not in done:
+                    retried.add(accn)
+            else:
+                done.add(accn)
+                retried.discard(accn)
+
+    if retried:
+        print(f"[checkpoint] Queuing {len(retried):,} prior transient-error accessions for clean retry.")
     next_idx = len(shards)
     return done, next_idx
 
@@ -96,11 +116,29 @@ def _consolidate_shards(shard_dir: Path, out_parquet: Path) -> int:
     if not shards:
         return 0
     dfs = [pd.read_parquet(sp) for sp in shards]
-    full = pd.concat(dfs, ignore_index=True).drop_duplicates(subset=["accession_number"], keep="last")
+    full = pd.concat(dfs, ignore_index=True)
+    if "fetch_status" in full.columns:
+        # Prefer successful fetches over earlier transient failures when deduplicating
+        full["_ok_rank"] = (full["fetch_status"] != "http_transient_error").astype(int)
+        full = full.sort_values("_ok_rank", kind="mergesort").drop(columns=["_ok_rank"])
+    full = full.drop_duplicates(subset=["accession_number"], keep="last")
     tmp = out_parquet.with_suffix(".tmp.parquet")
     full.to_parquet(tmp, compression="zstd", index=False)
     tmp.replace(out_parquet)
     return len(full)
+
+
+def _resolve_8k_period_end_anchor(row: dict[str, Any], fdate: date) -> date:
+    """Resolve exact XBRL `matched_period_end` when present, with Q4-safe fallback."""
+    m_pe = row.get("matched_period_end")
+    if m_pe is not None and m_pe != "" and not (isinstance(m_pe, float) and math.isnan(m_pe)):
+        return date.fromisoformat(str(m_pe)[:10])
+
+    # Fallback for older manifests lacking `matched_period_end`: if filed in Jan/Feb/early-Mar,
+    # subtract 50 days so Feb 1-19 Q4 earnings releases naturally anchor to prior calendar year!
+    if fdate.month in {1, 2} or (fdate.month == 3 and fdate.day <= 15):
+        return fdate - timedelta(days=50)
+    return fdate - timedelta(days=35)
 
 
 async def fetch_10k_item1_corpus_async(
@@ -141,7 +179,7 @@ async def fetch_10k_item1_corpus_async(
                 accn_nodash = accn.replace("-", "")
                 pdoc = str(row["primary_document"])
                 url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{accn_nodash}/{pdoc}"
-                raw_html = await _fetch_url_text(session, url, limiter)
+                raw_html, status = await _fetch_url_text(session, url, limiter)
                 item1_txt = extract_10k_item1_from_html(raw_html) if raw_html else None
                 return {
                     "cik": str(row["cik"]),
@@ -150,6 +188,7 @@ async def fetch_10k_item1_corpus_async(
                     "accession_number": accn,
                     "filing_date": str(row["filing_date"]),
                     "acceptance_et": str(row["acceptance_et"]),
+                    "fetch_status": status,
                     "item1_text": item1_txt,
                     "item1_char_len": len(item1_txt) if item1_txt else 0,
                 }
@@ -184,9 +223,17 @@ async def fetch_8k_releases_async(
     out_path = drive / "panel" / "releases_8k_parsed.parquet"
 
     df_m = pd.read_parquet(manifest_8k_parquet)
+    all_records = df_m.to_dict("records")
+    peer_gazetteer = build_universe_gazetteer(
+        (str(r.get("entity_name") or ""), str(r.get("ticker") or "")) for r in all_records
+    )
+
     done_accns, shard_idx = _load_completed_accessions(shard_dir)
-    pending = [row for row in df_m.to_dict("records") if str(row["accession_number"]) not in done_accns]
-    print(f"[8-K] Completed: {len(done_accns):,} | Remaining: {len(pending):,}")
+    pending = [row for row in all_records if str(row["accession_number"]) not in done_accns]
+    print(
+        f"[8-K] Completed: {len(done_accns):,} | Remaining: {len(pending):,} | "
+        f"Gazetteer peer aliases: {peer_gazetteer.alias_count:,}"
+    )
 
     if not pending and out_path.exists():
         return out_path
@@ -205,103 +252,74 @@ async def fetch_8k_releases_async(
                 accn_nodash = accn.replace("-", "")
                 pdoc = str(row["primary_document"] or "")
                 fdate = date.fromisoformat(str(row["filing_date"]))
-                approx_qend = date(fdate.year, fdate.month, 1)  # Coarse bound for dateline sanity
+                anchor_pe = _resolve_8k_period_end_anchor(row, fdate)
 
                 base_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{accn_nodash}"
-                item202_dt: date | None = None
+                raw_8k: str | None = None
                 if pdoc:
-                    raw_8k = await _fetch_url_text(session, f"{base_url}/{pdoc}", limiter)
-                    if raw_8k:
-                        txt_8k, _ = parse_html_document(raw_8k)
-                        item202_dt = extract_item202_issue_date(txt_8k)
+                    raw_8k, _ = await _fetch_url_text(session, f"{base_url}/{pdoc}", limiter)
 
-                idx_txt = await _fetch_url_text(session, f"{base_url}/index.json", limiter)
-                ex99_fname: str | None = None
-                if idx_txt:
+                idx_txt, idx_status = await _fetch_url_text(session, f"{base_url}/index.json", limiter)
+                if idx_status == "http_transient_error":
+                    fetch_status = "http_transient_error"
+                    ex99_fname = None
+                elif idx_txt is None:
+                    fetch_status = idx_status
+                    ex99_fname = None
+                else:
                     try:
                         ex99_fname = select_earnings_exhibit_filename(json.loads(idx_txt), pdoc)
+                        fetch_status = "ok" if ex99_fname else "no_ex99_in_index"
                     except json.JSONDecodeError:
                         ex99_fname = None
+                        fetch_status = "bad_index_json"
 
-                ex99_sha = None
-                ex99_dateline = None
-                tbl_rev_usd = None
-                tbl_prior_usd = None
-                tbl_yoy_pp = None
-                org_pp = None
-                guide_basis = None
-                guide_low = None
-                guide_high = None
-                guide_mid = None
-                guide_unit = None
-                clean_narrative = None
-                neutered_narrative = None
-                seed_channels_json = "{}"
-
+                raw_ex99: str | None = None
                 if ex99_fname:
-                    raw_ex99 = await _fetch_url_text(session, f"{base_url}/{ex99_fname}", limiter)
-                    if raw_ex99:
-                        ex99_sha = hashlib.sha256(raw_ex99.encode("utf-8")).hexdigest()
-                        txt_ex99, tbls_ex99 = parse_html_document(raw_ex99)
-                        ex99_dateline = extract_ex99_dateline_date(txt_ex99)
+                    raw_ex99, ex_status = await _fetch_url_text(session, f"{base_url}/{ex99_fname}", limiter)
+                    if ex_status == "http_transient_error":
+                        fetch_status = "http_transient_error"
+                    elif raw_ex99 is None:
+                        fetch_status = ex_status
 
-                        # Use filing_date - 45d as period-end year anchor for table header year matching
-                        anchor_pe = date.fromordinal(fdate.toordinal() - 35)
-                        trev = extract_table_3m_revenue(tbls_ex99, anchor_pe, full_text=txt_ex99)
-                        if trev is not None:
-                            tbl_rev_usd = trev.current_3m_revenue_usd
-                            tbl_prior_usd = trev.prior_year_3m_revenue_usd
-                            tbl_yoy_pp = trev.yoy_growth_pp
+                parsed = parse_complete_8k_release(
+                    raw_ex99,
+                    period_end=anchor_pe,
+                    raw_8k_html=raw_8k,
+                    entity_name=str(row.get("entity_name") or ""),
+                    ticker=str(row.get("ticker") or ""),
+                    peer_gazetteer=peer_gazetteer,
+                )
+                trev = parsed.table_revenue
+                g_ext = parsed.guidance
 
-                        org_pp, _ = extract_organic_or_cc_growth_pp(txt_ex99)
-                        g_ext = extract_forward_revenue_guidance(txt_ex99)
-                        if g_ext is not None:
-                            guide_basis = g_ext.basis
-                            guide_low = g_ext.low
-                            guide_high = g_ext.high
-                            guide_mid = g_ext.midpoint
-                            guide_unit = g_ext.unit
-
-                        snippets = extract_driver_evidence_snippets(txt_ex99, max_per_channel=2)
-                        seed_channels_json = json.dumps(snippets)
-
-                        # Keep top 24,000 chars of clean press release narrative (~4,000-5,000 tokens, fits ChronoBERT 8192 window)
-                        clean_narrative = txt_ex99[:24000]
-                        entity_name = str(row.get("entity_name") or "")
-                        short_name = entity_name.split(",")[0].replace("Inc.", "").replace("Corp.", "").strip()
-                        aliases = tuple(
-                            a for a in (entity_name, short_name, str(row.get("ticker") or "")) if len(a) >= 2
-                        )
-                        neutered_narrative = neuter_narrative_text(
-                            clean_narrative, entity_aliases=aliases, mask_numbers=True
-                        )
-
-                _ = approx_qend
                 return {
                     "cik": str(row["cik"]),
                     "ticker": str(row["ticker"]),
                     "entity_name": str(row["entity_name"]),
                     "sector": str(row["sector"]),
                     "accession_number": accn,
+                    "matched_period_end": anchor_pe.isoformat(),
                     "filing_date": str(row["filing_date"]),
                     "acceptance_et": str(row["acceptance_et"]),
                     "report_date": row.get("report_date"),
-                    "item202_issue_date": item202_dt.isoformat() if item202_dt else None,
+                    "fetch_status": fetch_status,
+                    "item202_issue_date": parsed.item202_issue_date.isoformat() if parsed.item202_issue_date else None,
                     "ex99_filename": ex99_fname,
-                    "ex99_sha256": ex99_sha,
-                    "ex99_dateline_date": ex99_dateline.isoformat() if ex99_dateline else None,
-                    "ex99_table_revenue_usd": tbl_rev_usd,
-                    "ex99_table_prior_usd": tbl_prior_usd,
-                    "ex99_table_yoy_pp": tbl_yoy_pp,
-                    "organic_or_cc_growth_pp": org_pp,
-                    "guidance_basis": guide_basis,
-                    "guidance_low": guide_low,
-                    "guidance_high": guide_high,
-                    "guidance_midpoint": guide_mid,
-                    "guidance_unit": guide_unit,
-                    "seed_channels_json": seed_channels_json,
-                    "clean_narrative": clean_narrative,
-                    "neutered_narrative": neutered_narrative,
+                    "ex99_sha256": parsed.ex99_sha256,
+                    "ex99_dateline_date": parsed.ex99_dateline_date.isoformat() if parsed.ex99_dateline_date else None,
+                    "ex99_table_revenue_usd": trev.current_3m_revenue_usd if trev else None,
+                    "ex99_table_prior_usd": trev.prior_year_3m_revenue_usd if trev else None,
+                    "ex99_table_yoy_pp": trev.yoy_growth_pp if trev else None,
+                    "organic_or_cc_growth_pp": parsed.organic_or_cc_growth_pp,
+                    "guidance_basis": g_ext.basis if g_ext else None,
+                    "guidance_low": g_ext.low if g_ext else None,
+                    "guidance_high": g_ext.high if g_ext else None,
+                    "guidance_midpoint": g_ext.midpoint if g_ext else None,
+                    "guidance_unit": g_ext.unit if g_ext else None,
+                    "seed_channels_json": json.dumps(parsed.driver_snippets),
+                    "clean_narrative": parsed.prose_narrative,
+                    "neutered_narrative": parsed.neutered_narrative,
                 }
 
         for start in range(0, len(pending), checkpoint_every):
