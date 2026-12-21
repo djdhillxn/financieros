@@ -1,35 +1,34 @@
 # Learning to Read Across Firms: Cross-Company Earnings Intelligence
 
-Point-in-time empirical research pipeline studying **directional information transfer and de-biased causal attribution across corporate earnings disclosures** (Project 01).
+End-to-end empirical research codebase studying **directional information transfer and de-biased causal attribution across corporate earnings disclosures** using 100% public SEC EDGAR filings and chronologically consistent language models (`manelalab/chrono-bert-v1-*`).
 
-## Design Principles
+## Local MacBook $\leftrightarrow$ Google Colab + Google Drive Workflow
 
-1. **Asymmetric Four-Clock Point-in-Time Discipline:** Peer news is eligible only at or after its SEC EDGAR Form 8-K (`Item 2.02`) `acceptanceDateTime` (upper bound), while a target firm is forecastable only prior to the minimum of its 8-K acceptance, event `reportDate`, parsed Item 2.02 press-release issue date, Exhibit 99.1 dateline, any preliminary 8-K, and Form 10-Q/10-K acceptance minus a 1-day safety buffer.
-2. **As-First-Reported XBRL + Exhibit 99.1 Financial Engine:** Avoids SEC `companyfacts` `"frame"` comparative restatement leakage via `argmin(filed)` selection, handles the 2018 ASC 606 revenue-concept break, derives standalone Q4 3-month revenue via `FY - Q3_9M_YTD`, and parses as-announced Form 8-K Exhibit 99.1 revenue tables so January Q4 announcements are usable weeks before February 10-K filings.
-3. **Three-Layer LLM Look-Ahead Defense:** Combines entity/date/numeric neutering (Engelberg et al., 2026), span-grounded extraction from pre-cutoff frozen weights, annual vintage `manelalab/chrono-bert-v1-{Y-1}1231` student models (He et al., 2025), and a 7-quarter prospective post-cutoff holdout (`2025Q1–2026Q3`).
-4. **Lightweight Local / Cluster-Scalable Split:** Core ingestion, clock verification, XBRL/HTML parsing, and leakage CI (`tests/test_pit_invariance.py`) run in zero-dependency Python 3.11+ (`< 50 MB` local footprint), while bulk panel assembly and GPU training (`ChronoBERT` + `vLLM`) install via `uv sync --extra core --extra gpu` on cluster/cloud GPUs.
+1. **Local MacBook (`< 10 MB` footprint, zero external dependencies required for unit tests):**
+   ```bash
+   # Run all 12 point-in-time invariance & end-to-end pipeline unit tests locally
+   PYTHONPATH=src python3 -m unittest discover -s tests -v
+   ```
+2. **Package or Push to Google Colab:**
+   - Either push this repo to GitHub and set `GIT_REPO_URL` in [notebooks/colab_pipeline.ipynb](file:///Users/dhillo/Garage/financieros/notebooks/colab_pipeline.ipynb), **or** zip the repo (excluding `data/`) into `MyDrive/earnings_readthrough/financieros.zip`:
+     ```bash
+     zip -r financieros.zip pyproject.toml README.md configs src scripts notebooks tests
+     ```
+3. **Run on Google Colab + Google Drive ([notebooks/colab_pipeline.ipynb](file:///Users/dhillo/Garage/financieros/notebooks/colab_pipeline.ipynb)):**
+   - **Stage 1 (Cells 1–4, CPU or any runtime):** Streams SEC bulk `submissions.zip` + `companyfacts.zip`, downloads & parses `10-K Item 1` and `8-K EX-99.1` releases with automatic 500-filing Drive checkpoints, builds the 10-K competitor graph, fits `M0–M3`, and saves `run1_baseline_bundle.zip` (`< 2 MB`) to Drive.
+   - **Stage 2 (Cells 5–7, `A100` or `L4` GPU):** Runs quote-verified `Qwen/Qwen2.5-32B-Instruct-AWQ` (`vLLM`, frozen Sept 2024), trains rolling annual `ChronoBERT-{Y-1}1231` extractors, runs `M4–M6` + 1,000× explanation-shuffle placebo tests, and exports `results_bundle.zip` (`< 15 MB`) to Drive to bring back here for analysis.
 
-## Quickstart (Local Phase 0 Verification & Audit)
+## Repository Structure
 
-```bash
-# 1. Run automated point-in-time invariance & XBRL/clock unit tests
-PYTHONPATH=src python3 -m unittest discover -s tests -v
-
-# 2. Run the live 5-sector SEC EDGAR Phase 0 feasibility & timestamp audit (< 30 MB cache)
-PYTHONPATH=src python3 scripts/run_phase0_audit.py
-```
-
-## Repository Layout
-
-- `configs/protocol_v1.toml` — Pre-registered splits, universe filters, clock rules, XBRL waterfall, and DEACS schema.
+- `configs/protocol_v1.toml` — Frozen universe, split dates (`2016–2026Q3`), clock buffers, XBRL revenue waterfall, and Colab/GPU settings.
 - `src/earnings_readthrough/`
-  - `config.py` — Typed frozen protocol loader.
-  - `pit_clock.py` — Asymmetric Four-Clock validator and peer-to-target pair eligibility engine.
-  - `xbrl_engine.py` — As-first-reported consolidated quarterly XBRL parser (`argmin(filed)` + Q4 `FY - 9M_YTD`).
-  - `ex99_parser.py` — Exhibit 99.1 dateline, Item 2.02 issue date, headline/table revenue, organic wedge, guidance, and entity/number neutering parser.
-  - `edgar_client.py` — Rate-limited, gzip-cached SEC EDGAR client with hard local disk-budget enforcement.
-  - `deacs_schema.py` — 7-channel DEACS attribution data structures and span-faithfulness verifier.
-  - `wrds_adapter.py` — Optional WRDS (`Compustat` / `I/B/E/S` / `CRSP`) integration interfaces.
-- `scripts/run_phase0_audit.py` — Live 5-sector SEC EDGAR audit across 20+ bellwethers and followers (`2024Q2`, `2024Q4`, `2025Q2`, `2026Q2`).
-- `tests/test_pit_invariance.py` — Time-travel mutation invariance and restatement-leakage unit tests.
-- `data_manifests/` — Saved Phase 0 audit ledger, SHA-256 accession manifest, and sector coverage metrics.
+  - `pit_clock.py` — US/Eastern date-safety engine (`Peer = MAX EDGAR acceptance`, `Target = MIN earliest wire/pre-announcement reveal - 1d buffer`).
+  - `xbrl_engine.py` — First-reported (`argmin(filed)`) consolidated XBRL quarterly revenue parser + Q4 `FY - 9M_YTD` derivation.
+  - `ex99_parser.py` — Form 8-K `EX-99.1` HTML 3-month revenue table, organic/FX bridge, forward guidance, dateline, and entity/number neutering parser.
+  - `ingest/` — Bulk SEC zip streamer (`bulk_panel.py`), 10-K Item 1 extractor (`item1_parser.py`), checkpointed async fetcher (`async_filings.py`), and panel assembler (`panel_assembler.py`).
+  - `graph/` — Point-in-time 10-K TF-IDF competitor network (`tnic_pit.py`) and `ChronoBERT` paragraph segment router (`segment_router.py`).
+  - `nlp/` — Loughran–McDonald sentiment (`sentiment_lm.py`), `vLLM` quote-verified teacher (`teacher_vllm.py`), and rolling `ChronoBERT-{Y-1}1231` student (`student_chronobert.py`).
+  - `models/` — IRLS Huber regressor (`linear_huber.py`), `M0–M3` numerical baselines (`baselines.py`), null-space projector (`nullspace.py`), and `M4–M6` transfer gates (`transfer.py`).
+  - `eval/` — Quarter-block bootstrap & two-way clustered SEs (`metrics.py`), 5 stress/placebo tests (`stress_tests.py`), and `< 15 MB` bundle exporter (`bundle_exporter.py`).
+- `scripts/colab_cli.py` & `notebooks/colab_pipeline.ipynb` — Turnkey Colab + Google Drive runners.
+- `tests/` — Point-in-time mutation invariance (`test_pit_invariance.py`) and full synthetic market integration tests (`test_end_to_end_pipeline.py`).

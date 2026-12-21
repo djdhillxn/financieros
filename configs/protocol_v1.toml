@@ -9,10 +9,15 @@ primary_comparison = "M5_vs_M3_paired_mae"
 min_economically_meaningful_mae_reduction_pp = 0.10
 
 [storage]
-# Strict local disk guard for lightweight Phase 0 audit (< 50 MB)
+# Strict local disk guard for lightweight Phase 0 check (< 50 MB)
 local_cache_dir = "data/cache/edgar_phase0"
 max_local_cache_mb = 45.0
-sec_rate_limit_req_per_sec = 7.0
+sec_rate_limit_req_per_sec = 8.0
+# Google Colab fast NVMe scratch & Google Drive checkpoint directories
+colab_scratch_dir = "/content/work/earnings_readthrough"
+colab_drive_dir = "/content/drive/MyDrive/earnings_readthrough"
+checkpoint_every_n_filings = 500
+default_start_year = 2016
 
 [universe]
 mode = "core_5_sectors" # Options: "core_5_sectors" | "full_us_operating"
@@ -73,9 +78,14 @@ prospective_post_cutoff_holdout = ["2025-01-01", "2026-09-30"]
 top_k_peers = 5
 surprise_volatility_floor_pp = 1.0
 huber_delta = 1.5
+decay_half_life_days = 14.0
 chronobert_repo_template = "manelalab/chrono-bert-v1-{prev_year}1231"
-frozen_teacher_model = "meta-llama/Meta-Llama-3.1-70B-Instruct"
-frozen_teacher_release_cutoff = "2024-07-23"
+chronobert_max_length = 4096
+frozen_teacher_model = "Qwen/Qwen2.5-32B-Instruct-AWQ"
+frozen_teacher_fallback_model = "Qwen/Qwen2.5-14B-Instruct"
+frozen_teacher_release_cutoff = "2024-09-17"
+vllm_max_model_len = 8192
+vllm_gpu_memory_utilization = 0.88
 
 [deacs_schema]
 channels = [

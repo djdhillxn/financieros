@@ -24,13 +24,16 @@ core = [
     "pyarrow>=15.0",
     "scikit-learn>=1.4",
     "lightgbm>=4.3",
+    "aiohttp>=3.9",
+    "matplotlib>=3.8",
+    "tqdm>=4.66",
 ]
 gpu = [
     "torch>=2.4",
     "transformers>=4.48.0",
     "datasets>=2.20",
     "accelerate>=0.33",
-    "vllm>=0.6.0",
+    "vllm>=0.6.3",
 ]
 dev = [
     "pytest>=8.0",

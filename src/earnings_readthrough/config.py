@@ -13,6 +13,25 @@ class StorageConfig:
     local_cache_dir: str
     max_local_cache_mb: float
     sec_rate_limit_req_per_sec: float
+    colab_scratch_dir: str = "/content/work/earnings_readthrough"
+    colab_drive_dir: str = "/content/drive/MyDrive/earnings_readthrough"
+    checkpoint_every_n_filings: int = 500
+    default_start_year: int = 2016
+
+
+@dataclass(frozen=True)
+class ModelsConfig:
+    top_k_peers: int
+    surprise_volatility_floor_pp: float
+    huber_delta: float
+    decay_half_life_days: float
+    chronobert_repo_template: str
+    chronobert_max_length: int
+    frozen_teacher_model: str
+    frozen_teacher_fallback_model: str
+    frozen_teacher_release_cutoff: date
+    vllm_max_model_len: int
+    vllm_gpu_memory_utilization: float
 
 
 @dataclass(frozen=True)
@@ -99,6 +118,7 @@ class ProtocolConfig:
     clock: ClockConfig
     xbrl: XBRLConfig
     splits: SplitsConfig
+    models: ModelsConfig
     deacs_channels: tuple[str, ...]
 
 
@@ -118,6 +138,10 @@ def load_protocol(path: str | Path) -> ProtocolConfig:
         local_cache_dir=raw["storage"]["local_cache_dir"],
         max_local_cache_mb=float(raw["storage"]["max_local_cache_mb"]),
         sec_rate_limit_req_per_sec=float(raw["storage"]["sec_rate_limit_req_per_sec"]),
+        colab_scratch_dir=str(raw["storage"].get("colab_scratch_dir", "/content/work/earnings_readthrough")),
+        colab_drive_dir=str(raw["storage"].get("colab_drive_dir", "/content/drive/MyDrive/earnings_readthrough")),
+        checkpoint_every_n_filings=int(raw["storage"].get("checkpoint_every_n_filings", 500)),
+        default_start_year=int(raw["storage"].get("default_start_year", 2016)),
     )
     universe = UniverseConfig(
         mode=raw["universe"]["mode"],
@@ -169,6 +193,22 @@ def load_protocol(path: str | Path) -> ProtocolConfig:
         historical_test=_parse_date_pair(raw["splits"]["historical_test"]),
         prospective_post_cutoff_holdout=_parse_date_pair(raw["splits"]["prospective_post_cutoff_holdout"]),
     )
+    models_raw = raw["models"]
+    models = ModelsConfig(
+        top_k_peers=int(models_raw["top_k_peers"]),
+        surprise_volatility_floor_pp=float(models_raw["surprise_volatility_floor_pp"]),
+        huber_delta=float(models_raw["huber_delta"]),
+        decay_half_life_days=float(models_raw.get("decay_half_life_days", 14.0)),
+        chronobert_repo_template=str(models_raw["chronobert_repo_template"]),
+        chronobert_max_length=int(models_raw.get("chronobert_max_length", 4096)),
+        frozen_teacher_model=str(models_raw["frozen_teacher_model"]),
+        frozen_teacher_fallback_model=str(
+            models_raw.get("frozen_teacher_fallback_model", "Qwen/Qwen2.5-14B-Instruct")
+        ),
+        frozen_teacher_release_cutoff=date.fromisoformat(models_raw["frozen_teacher_release_cutoff"]),
+        vllm_max_model_len=int(models_raw.get("vllm_max_model_len", 8192)),
+        vllm_gpu_memory_utilization=float(models_raw.get("vllm_gpu_memory_utilization", 0.88)),
+    )
     return ProtocolConfig(
         protocol_id=raw["meta"]["protocol_id"],
         frozen_date=date.fromisoformat(raw["meta"]["frozen_date"]),
@@ -182,5 +222,6 @@ def load_protocol(path: str | Path) -> ProtocolConfig:
         clock=clock,
         xbrl=xbrl,
         splits=splits,
+        models=models,
         deacs_channels=tuple(raw["deacs_schema"]["channels"]),
     )
