@@ -3,10 +3,13 @@
 Computes:
   - Equal-quarter-weighted and observation-weighted MAE, Huber loss, and volatility-scaled RMSE.
   - Paired error reductions `Delta_MAE(M_a vs M_b)` with:
-      1. Calendar-Quarter Block Bootstrap 95% confidence intervals & empirical p-values (10,000 draws),
+      1. Calendar-Quarter Block Bootstrap 95% confidence intervals & empirical p-values,
       2. Newey-West HAC standard errors across quarterly paired differentials,
       3. Two-Way Clustered Standard Errors (simultaneously clustered by Firm CIK and Calendar Quarter).
-  - Within-quarter and within-(quarter x sector) Spearman Rank IC & ICIR on surprise revisions.
+  - Within-quarter Spearman Rank IC & ICIR on surprise revisions relative to pre-season `M1`.
+  - Directional surprise-revision hit rates (`active_revision_hit_rate` and `overall_revision_sign_edge`).
+  - Product-market concentration (`tnic_hhi`) and alignment-cohort (`strict_aligned` vs `staggered`)
+    interaction splits.
 """
 
 from __future__ import annotations
@@ -133,6 +136,48 @@ def quarter_block_bootstrap_ci(
     return lo, hi, p_two_sided
 
 
+def compute_directional_revision_metrics(
+    rows: list[dict[str, Any]],
+    pred_col: str,
+    baseline_col: str = "pred_m1_pp",
+    min_revision_pp: float = 0.05,
+) -> tuple[float, float, int]:
+    """Evaluate how accurately `(pred - M1)` predicts the direction of unexpected growth `(y - M1)`.
+
+    Returns `(active_revision_hit_rate, overall_sign_score, active_revision_count)`:
+      - `active_revision_hit_rate`: fraction of non-trivial revisions (`|pred - M1| >= min_revision_pp`
+        and `|y - M1| >= min_revision_pp`) matching `sign(y - M1)`.
+      - `overall_sign_score`: scores `+1.0` for matching sign, `0.0` for opposite sign, and `0.5`
+        when `|pred - M1| < min_revision_pp` (so `M1` itself sits cleanly at `0.5000`).
+    """
+    if not rows or baseline_col not in rows[0] or pred_col not in rows[0]:
+        return 0.5, 0.5, 0
+
+    active_hits = 0
+    active_total = 0
+    overall_acc = 0.0
+
+    for r in rows:
+        y = float(r["y_target_pp"])
+        m1 = float(r[baseline_col])
+        pred = float(r[pred_col])
+        actual_surp = y - m1
+        rev = pred - m1
+
+        if abs(rev) < min_revision_pp or abs(actual_surp) < min_revision_pp:
+            overall_acc += 0.5
+        elif (rev > 0 and actual_surp > 0) or (rev < 0 and actual_surp < 0):
+            active_hits += 1
+            active_total += 1
+            overall_acc += 1.0
+        else:
+            active_total += 1
+
+    hit_rate = (active_hits / active_total) if active_total > 0 else 0.5
+    overall_score = overall_acc / len(rows)
+    return round(hit_rate, 4), round(overall_score, 4), active_total
+
+
 def filter_evaluation_slice(
     rows: list[dict[str, Any]],
     split_names: tuple[str, ...],
@@ -184,6 +229,7 @@ def evaluate_model_ladder(
         by_q.setdefault(str(r["calendar_quarter"]), []).append(r)
     ordered_qs = sorted(by_q.keys())
 
+    b_col = f"pred_{benchmark_key}_pp"
     models_report: dict[str, Any] = {}
     for mk in model_keys:
         col = f"pred_{mk}_pp"
@@ -200,8 +246,6 @@ def evaluate_model_ladder(
             for r in rows
         ]
 
-        # Equal-quarter-weighted MAE & paired error reduction vs benchmark_key (positive = beats benchmark)
-        b_col = f"pred_{benchmark_key}_pp"
         q_maes: list[float] = []
         q_paired_gains: list[float] = []
         q_rank_ics: list[float] = []
@@ -209,27 +253,36 @@ def evaluate_model_ladder(
         for cal_q in ordered_qs:
             q_rows = by_q[cal_q]
             q_ae = [abs(float(r["y_target_pp"]) - float(r[col])) for r in q_rows]
-            q_be = [abs(float(r["y_target_pp"]) - float(r[b_col])) for r in q_rows]
+            q_be = (
+                [abs(float(r["y_target_pp"]) - float(r[b_col])) for r in q_rows]
+                if b_col in q_rows[0]
+                else q_ae
+            )
             q_maes.append(sum(q_ae) / len(q_ae))
             q_paired_gains.append(sum(b - a for a, b in zip(q_ae, q_be)) / len(q_ae))
 
-            # Cross-sectional Spearman Rank IC on surprise relative to pre-season M1
-            actual_surp = [float(r["y_target_pp"]) - float(r["pred_m1_pp"]) for r in q_rows]
-            pred_rev = [float(r[col]) - float(r["pred_m1_pp"]) for r in q_rows]
-            ic = spearman_corr(pred_rev, actual_surp)
-            if ic is not None:
-                q_rank_ics.append(ic)
+            if "pred_m1_pp" in q_rows[0]:
+                actual_surp = [float(r["y_target_pp"]) - float(r["pred_m1_pp"]) for r in q_rows]
+                pred_rev = [float(r[col]) - float(r["pred_m1_pp"]) for r in q_rows]
+                ic = spearman_corr(pred_rev, actual_surp)
+                if ic is not None:
+                    q_rank_ics.append(ic)
 
-        all_paired_gains = [
-            abs(float(r["y_target_pp"]) - float(r[b_col])) - abs(float(r["y_target_pp"]) - float(r[col]))
-            for r in rows
-        ]
+        all_paired_gains = (
+            [
+                abs(float(r["y_target_pp"]) - float(r[b_col])) - abs(float(r["y_target_pp"]) - float(r[col]))
+                for r in rows
+            ]
+            if b_col in rows[0]
+            else [0.0] * len(rows)
+        )
         firms = [str(r["cik"]) for r in rows]
         q_ids = [str(r["calendar_quarter"]) for r in rows]
 
         nw_mean, nw_se, nw_t = newey_west_mean_se(q_paired_gains)
         cl_mean, cl_se, cl_t = two_way_clustered_mean_se(all_paired_gains, firms, q_ids)
         ci_lo, ci_hi, boot_p = quarter_block_bootstrap_ci(q_paired_gains, n_boot=n_boot)
+        hit_rate, sign_score, n_rev = compute_directional_revision_metrics(rows, col)
 
         mean_ic = statistics.mean(q_rank_ics) if q_rank_ics else 0.0
         sd_ic = statistics.stdev(q_rank_ics) if len(q_rank_ics) >= 2 else 0.0
@@ -242,6 +295,9 @@ def evaluate_model_ladder(
             "vol_scaled_huber": round(sum(huber_errs) / n, 4),
             "mean_quarterly_rank_ic": round(mean_ic, 4),
             "rank_icir": round(icir, 4),
+            "directional_revision_hit_rate": hit_rate,
+            "overall_revision_sign_score": sign_score,
+            "active_revision_count": n_rev,
             f"paired_mae_gain_vs_{benchmark_key}_quarter_mean_pp": round(nw_mean, 4),
             "newey_west_se_pp": round(nw_se, 4),
             "newey_west_t_stat": round(nw_t, 3),
@@ -258,4 +314,48 @@ def evaluate_model_ladder(
         "n_quarters": len(ordered_qs),
         "benchmark": benchmark_key,
         "models": models_report,
+    }
+
+
+def evaluate_hhi_and_alignment_interactions(
+    scored_rows: list[dict[str, Any]],
+    eval_splits: tuple[str, ...],
+    n_boot: int = 500,
+) -> dict[str, Any]:
+    """Stratify M5 vs M3 gains by product-market concentration (`tnic_hhi`) and peer alignment cohort."""
+    sl = filter_evaluation_slice(scored_rows, eval_splits, require_announced_peer=True)
+    if not sl:
+        return {"status": "empty_slice"}
+
+    hhis = sorted(float(r.get("tnic_hhi", 1.0)) for r in sl)
+    median_hhi = hhis[len(hhis) // 2]
+
+    high_hhi = [r for r in sl if float(r.get("tnic_hhi", 1.0)) >= median_hhi]
+    low_hhi = [r for r in sl if float(r.get("tnic_hhi", 1.0)) < median_hhi]
+    strict_only_targets = [r for r in sl if int(r.get("num_staggered_peers", 0)) == 0]
+    with_staggered_targets = [r for r in sl if int(r.get("num_staggered_peers", 0)) > 0]
+
+    def _summarize(sub: list[dict[str, Any]]) -> dict[str, Any]:
+        if not sub:
+            return {"n_obs": 0}
+        rep = evaluate_model_ladder(
+            sub, model_keys=("m1", "m3", "m5_dict", "m5_core", "m5", "m6"), benchmark_key="m3", n_boot=n_boot
+        )
+        m5_d = rep["models"].get("m5", {})
+        m3_d = rep["models"].get("m3", {})
+        return {
+            "n_obs": len(sub),
+            "m3_mae_pp": m3_d.get("quarter_equal_mae_pp"),
+            "m5_mae_pp": m5_d.get("quarter_equal_mae_pp"),
+            "m5_gain_vs_m3_pp": m5_d.get("paired_mae_gain_vs_m3_quarter_mean_pp"),
+            "m5_revision_hit_rate": m5_d.get("directional_revision_hit_rate"),
+            "two_way_cluster_t_stat": m5_d.get("two_way_cluster_t_stat"),
+        }
+
+    return {
+        "median_tnic_hhi_cutoff": round(median_hhi, 5),
+        "high_concentration_oligopoly_hhi": _summarize(high_hhi),
+        "low_concentration_dispersed_hhi": _summarize(low_hhi),
+        "strict_aligned_peers_only": _summarize(strict_only_targets),
+        "includes_staggered_bellwethers": _summarize(with_staggered_targets),
     }

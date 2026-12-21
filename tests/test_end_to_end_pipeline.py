@@ -16,12 +16,18 @@ import zipfile
 
 from earnings_readthrough.config import load_protocol
 from earnings_readthrough.eval.bundle_exporter import export_results_bundle
-from earnings_readthrough.eval.metrics import evaluate_model_ladder, filter_evaluation_slice
+from earnings_readthrough.eval.metrics import (
+    compute_directional_revision_metrics,
+    evaluate_model_ladder,
+    filter_evaluation_slice,
+)
 from earnings_readthrough.eval.stress_tests import (
     extract_f5_wins_and_failures_casebook,
     run_f1_explanation_shuffle_placebo,
     run_f2_wrong_sector_peer_placebo,
+    run_f3_sector_and_regime_stability,
     run_f4_peer_arrival_progression,
+    run_f6_lookahead_and_regime_audit,
 )
 from earnings_readthrough.graph.tnic_pit import (
     build_pit_competitor_graph,
@@ -779,6 +785,230 @@ class EndToEndPipelineTests(unittest.TestCase):
         self.assertGreater(core_coefs["core_shared_demand_pricing_gate"], 0.0)
         self.assertLess(core_coefs["core_competitive_idiosyncratic_gate"], 0.0)
         self.assertGreater(len(diag["fold_coef_history"]), 5)
+
+    def test_phase_d_true_loso_lookahead_audit_fast_shuffles_and_colab_bundle_integrity(self) -> None:
+        """End-to-end Phase D test verifying true out-of-sector refitted LOSO generalization,
+        fast F1 shuffles, F6 memorization-wedge decomposition, directional hit rates, RESULTS_SUMMARY.md,
+        colab_cli.py subcommands, and colab_pipeline.ipynb JSON schema validity.
+        """
+        import copy
+        import json
+        import sys
+
+        root = Path(__file__).resolve().parents[1]
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        from scripts.colab_cli import build_parser
+
+        # 1) Validate colab_pipeline.ipynb JSON & colab_cli.py subcommands
+        nb_obj = json.loads((root / "notebooks" / "colab_pipeline.ipynb").read_text(encoding="utf-8"))
+        self.assertEqual(nb_obj["nbformat"], 4)
+        self.assertGreaterEqual(len(nb_obj["cells"]), 8)
+
+        cli_p = build_parser()
+        for cmd in (
+            ["ingest-panel"],
+            ["fetch-filings"],
+            ["run-baselines"],
+            ["run-teacher"],
+            ["run-student"],
+            ["--audit-max-firms", "40", "run-lookahead-audit"],
+            ["--permutations", "1000", "run-full-eval"],
+        ):
+            parsed_args = cli_p.parse_args(cmd)
+            self.assertEqual(parsed_args.command, cmd[-1])
+
+        # 2) Simulate 3 sectors (Airlines, Semis, Software) across 2018-2025 (train -> val -> 2024 test -> 2025 post-cutoff)
+        cfg = load_protocol(root / "configs" / "protocol_v1.toml")
+        rng = random.Random(2028)
+        sector_clusters = [
+            (
+                "airlines_transport",
+                4512,
+                "passenger airline aircraft aviation cabin carrier flights " * 25,
+                ("0101", "AIRA"),
+                ("0102", "AIRB"),
+            ),
+            (
+                "semis_hardware",
+                3674,
+                "semiconductor silicon wafer chip transistor analog foundry " * 25,
+                ("0201", "SMIA"),
+                ("0202", "SMIB"),
+            ),
+            (
+                "enterprise_software",
+                7372,
+                "enterprise cloud SaaS observability platform subscription workflow " * 25,
+                ("0301", "SWFA"),
+                ("0302", "SWFB"),
+            ),
+        ]
+        item1_rows = []
+        for _, _, txt, (c1, _), (c2, _) in sector_clusters:
+            item1_rows.append({"cik": c1, "filing_date": "2017-02-01", "item1_text": txt})
+            item1_rows.append({"cik": c2, "filing_date": "2017-02-01", "item1_text": txt})
+
+        q_ends = [
+            date(yr, m, 30 if m in (6, 9) else 31)
+            for yr in range(2018, 2026)
+            for m in (3, 6, 9, 12)
+            if not (yr == 2025 and m == 12)
+        ]
+
+        u_rows, r_rows, nlp_map = [], [], {}
+        for q_idx, pe in enumerate(q_ends):
+            split_name = cfg.splits.assign_split(pe)
+            for s_idx, (sec_name, sic_code, _, early_f, late_f) in enumerate(sector_clusters):
+                is_rivalry = ((q_idx + s_idx) % 2 == 1)
+                shock = rng.choice([-8.0, -6.0, 6.0, 8.0])
+                early_yoy = 5.0 + shock
+                late_yoy = 5.0 + (-0.75 if is_rivalry else 0.75) * shock + rng.gauss(0, 0.35)
+
+                for is_late, (cik, tkr), yoy_v in ((False, early_f, early_yoy), (True, late_f, late_yoy)):
+                    f_dt = pe + timedelta(days=25 if is_late else 11)
+                    accn = f"{cik}-{pe.isoformat()}"
+                    u_rows.append(
+                        {
+                            "cik": cik,
+                            "ticker": tkr,
+                            "entity_name": tkr,
+                            "sic": sic_code,
+                            "sector": sec_name,
+                            "period_start": (pe - timedelta(days=90)).isoformat(),
+                            "period_end": pe.isoformat(),
+                            "duration_days": 90,
+                            "fiscal_quarter_hint": f"Q{(pe.month - 1)//3 + 1}",
+                            "split_name": split_name,
+                            "trailing_4q_revenue_usd_pit": 2_000_000_000.0,
+                            "xbrl_revenue_usd": 500_000_000.0,
+                            "xbrl_prior_year_usd": 470_000_000.0,
+                            "xbrl_yoy_growth_pp": yoy_v,
+                            "xbrl_first_filed_date": f_dt.isoformat(),
+                            "xbrl_source_form": "10-Q",
+                            "xbrl_source_accn": accn,
+                            "xbrl_concept": "Revenues",
+                            "xbrl_derivation": "standalone_3m",
+                            "eight_k_accession": accn,
+                            "eight_k_filing_date": f_dt.isoformat(),
+                            "eight_k_acceptance_et": f"{f_dt.isoformat()}T08:00:00-04:00",
+                            "eight_k_report_date": f_dt.isoformat(),
+                            "eight_k_primary_doc": "8k.htm",
+                            "prelim_8k_date": None,
+                            "ten_qk_filing_date": f_dt.isoformat(),
+                            "ten_qk_acceptance_et": f"{f_dt.isoformat()}T17:00:00-04:00",
+                            "latest_10k_accession_pit": f"10k-{cik}",
+                            "latest_10k_filing_date_pit": "2017-02-01",
+                        }
+                    )
+                    r_rows.append(
+                        {
+                            "accession_number": accn,
+                            "filing_date": f_dt.isoformat(),
+                            "item202_issue_date": f_dt.isoformat(),
+                            "ex99_dateline_date": f_dt.isoformat(),
+                            "ex99_table_revenue_usd": 500_000_000.0,
+                            "ex99_table_yoy_pp": yoy_v,
+                            "organic_or_cc_growth_pp": None,
+                            "guidance_midpoint": None,
+                            "guidance_low": None,
+                            "guidance_high": None,
+                            "guidance_unit": None,
+                        }
+                    )
+                    s_dir = 1.0 if shock > 0 else -1.0
+                    deacs = [0.0] * 7
+                    if is_rivalry:
+                        deacs[2] = 0.9 * s_dir
+                    else:
+                        deacs[0] = 0.9 * s_dir
+                    nlp_map[accn] = {
+                        "lm_net_sentiment": 0.3 * s_dir,
+                        "lm_unc_pct": 0.15,
+                        "student_tone": 0.3 * s_dir,
+                        **{f"stu_{c}_score": deacs[idx] for idx, c in enumerate(cfg.deacs_channels)},
+                        "release_embedding": [deacs[0], deacs[2], rng.gauss(0, 0.05), rng.gauss(0, 0.05)],
+                    }
+
+        panel = assemble_point_in_time_panel(u_rows, r_rows, item1_rows, cfg)
+        base_scored, _ = run_expanding_window_baselines(panel, min_warmup_quarters=3, l2_spillover=2.0)
+        enriched = attach_nlp_signals_to_panel(base_scored, nlp_map, include_embeddings_in_peer_dicts=False)
+        emb_lookup = extract_embeddings_by_accession(nlp_map)
+        scored_all, diag_t = run_expanding_window_transfer_models(
+            enriched,
+            l2_m5_core=1.0,
+            l2_m5_full=2.0,
+            primary_m5_variant="m5_core",
+            n_nullspace_dims=2,
+            embeddings_by_accession=emb_lookup,
+        )
+
+        holdout_splits = ("historical_test", "prospective_post_cutoff_holdout")
+        holdout_sl = filter_evaluation_slice(scored_all, holdout_splits, require_announced_peer=True)
+
+        # 3) Directional revision hit rate check: M1 baseline == 0.50, M5 > 0.75
+        _, m1_sign_score, _ = compute_directional_revision_metrics(holdout_sl, "pred_m1_pp")
+        m5_hit_rate, _, _ = compute_directional_revision_metrics(holdout_sl, "pred_m5_pp")
+        self.assertEqual(m1_sign_score, 0.5)
+        self.assertGreater(m5_hit_rate, 0.75)
+
+        # 4) True Out-of-Sector Re-Fitted LOSO: training ONLY on Airlines + Semis predicts Software zero-shot!
+        f3 = run_f3_sector_and_regime_stability(
+            scored_all, holdout_splits, l2_m5=1.0, primary_m5_variant="m5_core"
+        )
+        sw_loso = f3["true_out_of_sector_refitted_loso"]["enterprise_software"]
+        self.assertGreater(sw_loso["out_of_sector_gain_vs_m3_pp"], 1.0)
+        self.assertGreater(f3["pooled_true_out_of_sector_loso_gain_vs_m3_pp"], 1.0)
+
+        # 5) Fast F1 shuffle benchmark (60 permutations in pure Python)
+        f1 = run_f1_explanation_shuffle_placebo(
+            scored_all, holdout_splits, n_permutations=60, l2_m5=1.0, primary_m5_variant="m5_core"
+        )
+        self.assertEqual(len(f1["null_gains_sample"]), 60)
+        self.assertLess(f1["fisher_randomization_p_value"], 0.05)
+        self.assertLess(f1["elapsed_seconds"], 6.0)
+
+        # 6) F6 Look-Ahead & Memorization Audit: inject artificial pre-cutoff leak into unneutered track
+        fake_unneutered = copy.deepcopy(scored_all)
+        for r in fake_unneutered:
+            pe_s = str(r["period_end"])[:10]
+            if "2022-01-01" <= pe_s <= "2024-09-17":
+                # Simulate pretraining recall reducing error artificially by 50% pre-cutoff only
+                r["pred_m5_pp"] = 0.5 * float(r["pred_m5_pp"]) + 0.5 * float(r["y_target_pp"])
+        f6 = run_f6_lookahead_and_regime_audit(
+            scored_all, unneutered_scored_rows=fake_unneutered, teacher_cutoff_iso="2024-09-17", n_boot=200
+        )
+        self.assertGreater(f6["strict_post_cutoff_2025_2026"]["m5_gain_vs_m3_pp"], 1.0)
+        cf_audit = f6["neutered_vs_unneutered_counterfactual"]
+        self.assertGreater(cf_audit["unneutered_minus_neutered_gain_pre_cutoff_pp"], 0.15)
+        self.assertAlmostEqual(cf_audit["unneutered_minus_neutered_gain_post_cutoff_pp"], 0.0, places=4)
+        self.assertGreater(cf_audit["memorization_inflation_decay_pp"], 0.15)
+
+        # 7) Export bundle and check RESULTS_SUMMARY.md + expanded prediction columns
+        rep_post = evaluate_model_ladder(
+            filter_evaluation_slice(scored_all, ("prospective_post_cutoff_holdout",), True), n_boot=100
+        )
+        with tempfile.TemporaryDirectory() as tmpd:
+            zpath = export_results_bundle(
+                scored_all,
+                {"prospective_post_cutoff_2025_2026_all_actionable": rep_post},
+                diag_t,
+                {
+                    "f1_within_quarter_sector_explanation_shuffle": f1,
+                    "f3_sector_and_regime_stability": f3,
+                    "f6_lookahead_and_structural_audit": f6,
+                },
+                extract_f5_wins_and_failures_casebook(scored_all, holdout_splits, top_k=5),
+                tmpd,
+            )
+            with zipfile.ZipFile(zpath, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("RESULTS_SUMMARY.md", names)
+                self.assertIn("panel_predictions.csv", names)
+                csv_head = zf.read("panel_predictions.csv").decode("utf-8").splitlines()[0]
+                self.assertIn("pred_m5_dict_pp", csv_head)
+                self.assertIn("pred_m5_core_pp", csv_head)
+                self.assertIn("tnic_hhi", csv_head)
 
 
 if __name__ == "__main__":

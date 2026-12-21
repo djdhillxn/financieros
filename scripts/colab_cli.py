@@ -1,8 +1,17 @@
 """Command-line entrypoint for staged Google Colab + Google Drive execution.
 
-Running each GPU stage (`run-teacher`, `run-student`, `run-full-eval`) as its own CLI
-invocation inside Colab guarantees 100% CUDA VRAM release between vLLM and PyTorch
-ChronoBERT training without requiring notebook kernel restarts.
+Running each GPU stage (`run-teacher`, `run-student`, `run-lookahead-audit`, `run-full-eval`)
+as its own CLI invocation inside Colab guarantees 100% CUDA VRAM release between vLLM and
+PyTorch ChronoBERT training without requiring notebook kernel restarts.
+
+Phase A-D Architecture Highlights:
+  - Validation-locked hyperparameter tuning on `2022-2023` (`baseline_hyperparams.json`,
+    `transfer_hyperparams.json`), scoring `2024` and `2025-2026` strictly once.
+  - Fast Zstd Parquet flat-table panel storage (`targets_*.parquet` + `peer_edges_*.parquet`)
+    across both canonical clocks (`pre_target_3d` and `first_peer_plus_1d`).
+  - Compact `.npz` `float16` embedding loading with zero per-edge 768-float duplication.
+  - Vectorized `< 15s` 1,000x `F1` explanation shuffles, true out-of-sector re-fitted `LOSO`,
+    `F6` pre- vs. post-cutoff look-ahead audit, and all 4 publication figures in `results_bundle.zip`.
 """
 
 from __future__ import annotations
@@ -23,6 +32,7 @@ from earnings_readthrough.eval.stress_tests import (
     run_f2_wrong_sector_peer_placebo,
     run_f3_sector_and_regime_stability,
     run_f4_peer_arrival_progression,
+    run_f6_lookahead_and_regime_audit,
 )
 from earnings_readthrough.graph.segment_router import cache_item1_paragraph_embeddings_colab
 from earnings_readthrough.ingest.async_filings import (
@@ -30,14 +40,28 @@ from earnings_readthrough.ingest.async_filings import (
     fetch_10k_item1_corpus_async,
 )
 from earnings_readthrough.ingest.bulk_panel import run_bulk_panel_build
-from earnings_readthrough.ingest.panel_assembler import assemble_point_in_time_panel
-from earnings_readthrough.models.baselines import run_expanding_window_baselines
+from earnings_readthrough.ingest.panel_assembler import (
+    assemble_both_canonical_clocks,
+    assemble_point_in_time_panel,
+    flatten_panel_rows_to_tables,
+    precompute_monthly_pit_graphs,
+    rehydrate_panel_rows_from_tables,
+)
+from earnings_readthrough.models.baselines import (
+    run_expanding_window_baselines,
+    tune_baseline_hyperparameters_on_validation,
+)
 from earnings_readthrough.models.transfer import (
     attach_nlp_signals_to_panel,
     run_expanding_window_transfer_models,
+    tune_transfer_hyperparameters_on_validation,
 )
+from earnings_readthrough.nlp.dictionary_deacs import score_dictionary_deacs_channels
 from earnings_readthrough.nlp.sentiment_lm import score_loughran_mcdonald_sentiment
-from earnings_readthrough.nlp.student_chronobert import train_and_infer_rolling_chronobert_colab
+from earnings_readthrough.nlp.student_chronobert import (
+    load_student_predictions_and_embeddings,
+    train_and_infer_rolling_chronobert_colab,
+)
 from earnings_readthrough.nlp.teacher_vllm import (
     export_blind_human_audit_csv,
     run_teacher_annotation_colab,
@@ -46,6 +70,28 @@ from earnings_readthrough.nlp.teacher_vllm import (
 
 def _default_config_path() -> Path:
     return Path(__file__).resolve().parents[1] / "configs" / "protocol_v1.toml"
+
+
+def _save_panel_parquet_pair(rows: list[dict[str, Any]], panel_dir: Path, tag: str) -> None:
+    import pandas as pd
+
+    t_rows, e_rows = flatten_panel_rows_to_tables(rows)
+    panel_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(t_rows).to_parquet(panel_dir / f"targets_{tag}.parquet", compression="zstd", index=False)
+    pd.DataFrame(e_rows).to_parquet(panel_dir / f"peer_edges_{tag}.parquet", compression="zstd", index=False)
+
+
+def _load_panel_parquet_pair(panel_dir: Path, tag: str) -> list[dict[str, Any]] | None:
+    import pandas as pd
+
+    t_p = panel_dir / f"targets_{tag}.parquet"
+    e_p = panel_dir / f"peer_edges_{tag}.parquet"
+    if t_p.exists() and e_p.exists():
+        t_rows = pd.read_parquet(t_p).to_dict("records")
+        e_df = pd.read_parquet(e_p)
+        e_rows = e_df.to_dict("records") if not e_df.empty else []
+        return rehydrate_panel_rows_from_tables(t_rows, e_rows)
+    return None
 
 
 def cmd_ingest_panel(args: argparse.Namespace) -> None:
@@ -90,47 +136,88 @@ def cmd_run_baselines(args: argparse.Namespace) -> None:
 
     cfg = load_protocol(args.config)
     drive = Path(args.drive_dir or cfg.storage.colab_drive_dir)
-    u_rows = pd.read_parquet(drive / "panel" / "universe_quarters.parquet").to_dict("records")
-    r_rows = pd.read_parquet(drive / "panel" / "releases_8k_parsed.parquet").to_dict("records")
-    i1_rows = pd.read_parquet(drive / "panel" / "item1_10k_corpus.parquet").to_dict("records")
+    panel_dir = drive / "panel"
+    u_rows = pd.read_parquet(panel_dir / "universe_quarters.parquet").to_dict("records")
+    r_rows = pd.read_parquet(panel_dir / "releases_8k_parsed.parquet").to_dict("records")
+    i1_rows = pd.read_parquet(panel_dir / "item1_10k_corpus.parquet").to_dict("records")
 
-    assembled = assemble_point_in_time_panel(
+    both = assemble_both_canonical_clocks(
         universe_rows=u_rows,
         release_rows=r_rows,
         item1_rows=i1_rows,
         cfg=cfg,
-        clock_mode="pre_target_3d",
-        tau_offset_days=-3,
+        allow_staggered_bellwethers=True,
     )
-    scored_b, diag_b = run_expanding_window_baselines(
-        assembled,
+    rows_pre3 = rehydrate_panel_rows_from_tables(
+        both["pre_target_3d"].target_rows, both["pre_target_3d"].peer_edges
+    )
+    rows_fp1 = rehydrate_panel_rows_from_tables(
+        both["first_peer_plus_1d"].target_rows, both["first_peer_plus_1d"].peer_edges
+    )
+
+    # Tune baseline L2 & recency half-life strictly on 2022-2023 Validation (zero 2024/2025 access)
+    hp_base = tune_baseline_hyperparameters_on_validation(
+        rows_pre3,
         huber_delta=cfg.models.huber_delta,
-        half_life_days=cfg.models.decay_half_life_days,
+    )
+    (panel_dir / "baseline_hyperparams.json").write_text(
+        json.dumps(
+            {
+                "l2_own_history": hp_base.l2_own_history,
+                "l2_spillover": hp_base.l2_spillover,
+                "half_life_days": hp_base.half_life_days,
+                "validation_audit": hp_base.validation_audit,
+                "graph_diagnostics_pre_target_3d": both["pre_target_3d"].graph_diagnostics,
+                "graph_diagnostics_first_peer_plus_1d": both["first_peer_plus_1d"].graph_diagnostics,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    scored_pre3, diag_b = run_expanding_window_baselines(
+        rows_pre3,
+        l2_own_history=hp_base.l2_own_history,
+        l2_spillover=hp_base.l2_spillover,
+        huber_delta=cfg.models.huber_delta,
+        half_life_days=hp_base.half_life_days,
         include_lgbm_challenger=True,
     )
+    scored_fp1, _ = run_expanding_window_baselines(
+        rows_fp1,
+        l2_own_history=hp_base.l2_own_history,
+        l2_spillover=hp_base.l2_spillover,
+        huber_delta=cfg.models.huber_delta,
+        half_life_days=hp_base.half_life_days,
+        include_lgbm_challenger=False,
+    )
 
-    out_panel_json = drive / "panel" / "baseline_panel_m0_m3.json"
-    out_panel_json.write_text(json.dumps(scored_b), encoding="utf-8")
+    _save_panel_parquet_pair(scored_pre3, panel_dir, "pre_target_3d")
+    _save_panel_parquet_pair(scored_fp1, panel_dir, "first_peer_plus_1d")
 
-    # Export compact Run-1 CPU baseline summary zip (< 2 MB) to bring back to MacBook
-    tables = {
-        split: evaluate_model_ladder(
-            filter_evaluation_slice(scored_b, (split,), require_announced_peer=True),
+    tables = {}
+    for split in ("validation", "historical_test", "prospective_post_cutoff_holdout"):
+        tables[f"{split}_pre_target_3d"] = evaluate_model_ladder(
+            filter_evaluation_slice(scored_pre3, (split,), require_announced_peer=True),
             model_keys=("m0", "m1", "m2", "m3"),
             benchmark_key="m1",
         )
-        for split in ("validation", "historical_test", "prospective_post_cutoff_holdout")
-    }
+        tables[f"{split}_first_peer_plus_1d"] = evaluate_model_ladder(
+            filter_evaluation_slice(scored_fp1, (split,), require_announced_peer=True),
+            model_keys=("m0", "m1", "m2", "m3"),
+            benchmark_key="m1",
+        )
+
     zip_p = export_results_bundle(
-        scored_rows=scored_b,
+        scored_rows=scored_pre3,
         summary_tables=tables,
-        model_diagnostics=diag_b,
-        falsification_report={"note": "Run 1 CPU baseline check complete"},
+        model_diagnostics={**diag_b, "validation_tuning": hp_base.validation_audit},
+        falsification_report={"note": "Run 1 CPU baseline check complete across both canonical clocks"},
         casebook={},
         out_dir=drive / "results_run1_baselines",
         bundle_zip_name="run1_baseline_bundle.zip",
     )
-    print("[baselines] Saved Run-1 baseline bundle ->", zip_p)
+    print("[baselines] Saved Run-1 Zstd Parquet baseline panels & summary bundle ->", zip_p)
     print(json.dumps(tables, indent=2))
 
 
@@ -141,7 +228,6 @@ def cmd_run_teacher(args: argparse.Namespace) -> None:
     drive = Path(args.drive_dir or cfg.storage.colab_drive_dir)
     rel_pq = drive / "panel" / "releases_8k_parsed.parquet"
 
-    # Export 250-row blind human-review CSV once
     blind_csv = drive / "nlp" / "blind_human_audit_250.csv"
     if not blind_csv.exists():
         rel_rows = pd.read_parquet(rel_pq).to_dict("records")
@@ -172,7 +258,7 @@ def cmd_run_student(args: argparse.Namespace) -> None:
         drive_dir=drive,
         chronobert_template=cfg.models.chronobert_repo_template,
         eval_start_year=max(2018, args.start_year + 2),
-        max_length=min(cfg.models.chronobert_max_length, 3072),
+        max_length=min(cfg.models.chronobert_max_length, 2048),
         use_neutered_input=True,
         output_tag="masked",
     )
@@ -183,28 +269,111 @@ def cmd_run_student(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_run_lookahead_audit(args: argparse.Namespace) -> None:
+    """Optional stratified Unneutered Teacher + Unmasked Student counterfactual for `RQ3` (`F6`)."""
+    import pandas as pd
+
+    cfg = load_protocol(args.config)
+    drive = Path(args.drive_dir or cfg.storage.colab_drive_dir)
+    rel_pq = drive / "panel" / "releases_8k_parsed.parquet"
+
+    df_rel = pd.read_parquet(rel_pq)
+    if args.audit_max_firms and args.audit_max_firms > 0:
+        # Stratified firm sample across sectors so counterfactual finishes in ~15-20 min on GPU
+        distinct_firms = df_rel[["cik", "sector"]].drop_duplicates()
+        per_sec = max(5, args.audit_max_firms // max(int(distinct_firms["sector"].nunique()), 1))
+        sampled_ciks = set(
+            distinct_firms.groupby("sector", group_keys=False)
+            .apply(lambda g: g.head(per_sec))["cik"]
+            .astype(str)
+            .tolist()
+        )
+        sub_df = df_rel[df_rel["cik"].astype(str).isin(sampled_ciks)].copy()
+        audit_rel_pq = drive / "nlp" / "releases_8k_lookahead_audit_subset.parquet"
+        audit_rel_pq.parent.mkdir(parents=True, exist_ok=True)
+        sub_df.to_parquet(audit_rel_pq, compression="zstd", index=False)
+        print(
+            f"[lookahead-audit] Selected stratified subset of {len(sampled_ciks):,} firms "
+            f"({len(sub_df):,} releases) -> {audit_rel_pq}"
+        )
+    else:
+        audit_rel_pq = rel_pq
+
+    tch_un_pq = run_teacher_annotation_colab(
+        releases_parquet=audit_rel_pq,
+        drive_dir=drive,
+        model_name=args.teacher_model or cfg.models.frozen_teacher_model,
+        max_model_len=cfg.models.vllm_max_model_len,
+        gpu_memory_utilization=cfg.models.vllm_gpu_memory_utilization,
+        neuter_entities=False,
+        output_tag="unneutered",
+    )
+    train_and_infer_rolling_chronobert_colab(
+        releases_parquet=audit_rel_pq,
+        teacher_parquet=tch_un_pq,
+        drive_dir=drive,
+        chronobert_template=cfg.models.chronobert_repo_template,
+        eval_start_year=max(2018, args.start_year + 2),
+        max_length=min(cfg.models.chronobert_max_length, 2048),
+        use_neutered_input=False,
+        output_tag="unmasked",
+    )
+
+
+def _build_nlp_maps_from_drive(
+    drive: Path,
+    df_rel_prose: Any,
+    output_tag: str = "masked",
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[float]]]:
+    stu_rows, rel_embs, span_embs = load_student_predictions_and_embeddings(drive, output_tag=output_tag)
+    nlp_map: dict[str, dict[str, Any]] = {}
+    for row in df_rel_prose.to_dict("records"):
+        acc = str(row["accession_number"])
+        prose = row.get("clean_narrative")
+        nlp_map[acc] = {
+            **score_loughran_mcdonald_sentiment(prose),
+            "dict_deacs_scores": score_dictionary_deacs_channels(prose),
+        }
+    for row in stu_rows:
+        acc = str(row["accession_number"])
+        entry = nlp_map.setdefault(acc, {})
+        entry.update(row)
+        if acc in span_embs:
+            entry["driver_span_embedding"] = span_embs[acc]
+    return nlp_map, rel_embs
+
+
 def cmd_run_full_eval(args: argparse.Namespace) -> None:
     import pandas as pd
 
     cfg = load_protocol(args.config)
     drive = Path(args.drive_dir or cfg.storage.colab_drive_dir)
+    panel_dir = drive / "panel"
 
-    base_rows: list[dict[str, Any]] = json.loads(
-        (drive / "panel" / "baseline_panel_m0_m3.json").read_text(encoding="utf-8")
-    )
+    # Load validation-locked baseline hyperparameters
+    hp_base_path = panel_dir / "baseline_hyperparams.json"
+    if hp_base_path.exists():
+        hp_base_raw = json.loads(hp_base_path.read_text(encoding="utf-8"))
+        l2_own = float(hp_base_raw.get("l2_own_history", 2.0))
+        l2_spill = float(hp_base_raw.get("l2_spillover", 5.0))
+        half_life = float(hp_base_raw.get("half_life_days", cfg.models.decay_half_life_days))
+    else:
+        l2_own, l2_spill, half_life = 2.0, 5.0, cfg.models.decay_half_life_days
+
+    base_pre3 = _load_panel_parquet_pair(panel_dir, "pre_target_3d")
+    if base_pre3 is None:
+        legacy_json = panel_dir / "baseline_panel_m0_m3.json"
+        if legacy_json.exists():
+            base_pre3 = json.loads(legacy_json.read_text(encoding="utf-8"))
+        else:
+            raise FileNotFoundError("Baseline panel not found; run `run-baselines` first.")
+    base_fp1 = _load_panel_parquet_pair(panel_dir, "first_peer_plus_1d")
+
     df_rel = pd.read_parquet(
-        drive / "panel" / "releases_8k_parsed.parquet",
+        panel_dir / "releases_8k_parsed.parquet",
         columns=["accession_number", "clean_narrative"],
     )
-    df_stu = pd.read_parquet(drive / "nlp" / "student_predictions_masked.parquet")
-
-    nlp_map: dict[str, dict[str, Any]] = {}
-    for row in df_rel.to_dict("records"):
-        acc = str(row["accession_number"])
-        nlp_map[acc] = score_loughran_mcdonald_sentiment(row.get("clean_narrative"))
-    for row in df_stu.to_dict("records"):
-        acc = str(row["accession_number"])
-        nlp_map.setdefault(acc, {}).update(row)
+    nlp_map, rel_embs = _build_nlp_maps_from_drive(drive, df_rel, output_tag="masked")
 
     para_path = drive / "nlp" / "item1_paragraph_embeddings.parquet"
     para_map: dict[str, list[list[float]]] = {}
@@ -212,14 +381,51 @@ def cmd_run_full_eval(args: argparse.Namespace) -> None:
         for row in pd.read_parquet(para_path).to_dict("records"):
             para_map[str(row["accession_number"])] = row["paragraph_embeddings"]
 
-    enriched = attach_nlp_signals_to_panel(base_rows, nlp_map, para_map)
-    scored_all, diag_t = run_expanding_window_transfer_models(
-        enriched,
-        huber_delta=cfg.models.huber_delta,
-        half_life_days=cfg.models.decay_half_life_days,
+    # Attach scalar NLP signals WITHOUT duplicating 768-float embeddings across peer dicts
+    enriched_pre3 = attach_nlp_signals_to_panel(
+        base_pre3, nlp_map, para_map, include_embeddings_in_peer_dicts=False
     )
 
-    summary_tables = {
+    # Tune transfer L2s, null-space dims & primary_m5_variant strictly on 2022-2023 Validation
+    hp_trans = tune_transfer_hyperparameters_on_validation(
+        enriched_pre3,
+        half_life_days=half_life,
+        huber_delta=cfg.models.huber_delta,
+        embeddings_by_accession=rel_embs,
+    )
+    (drive / "nlp" / "transfer_hyperparams.json").write_text(
+        json.dumps(
+            {
+                "l2_m4": hp_trans.l2_m4,
+                "l2_m5_dict": hp_trans.l2_m5_dict,
+                "l2_m5_core": hp_trans.l2_m5_core,
+                "l2_m5_full": hp_trans.l2_m5_full,
+                "l2_m6": hp_trans.l2_m6,
+                "n_nullspace_dims": hp_trans.n_nullspace_dims,
+                "primary_m5_variant": hp_trans.primary_m5_variant,
+                "validation_audit": hp_trans.validation_audit,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    scored_all, diag_t = run_expanding_window_transfer_models(
+        enriched_pre3,
+        l2_m4=hp_trans.l2_m4,
+        l2_m5_dict=hp_trans.l2_m5_dict,
+        l2_m5_core=hp_trans.l2_m5_core,
+        l2_m5_full=hp_trans.l2_m5_full,
+        l2_m6=hp_trans.l2_m6,
+        primary_m5_variant=hp_trans.primary_m5_variant,
+        huber_delta=cfg.models.huber_delta,
+        half_life_days=half_life,
+        n_nullspace_dims=hp_trans.n_nullspace_dims,
+        embeddings_by_accession=rel_embs,
+    )
+    diag_t["validation_tuning_audit"] = hp_trans.validation_audit
+
+    summary_tables: dict[str, Any] = {
         "validation_all_actionable": evaluate_model_ladder(
             filter_evaluation_slice(scored_all, ("validation",), True, 0.0)
         ),
@@ -234,35 +440,108 @@ def cmd_run_full_eval(args: argparse.Namespace) -> None:
         ),
     }
 
+    # Evaluate second canonical clock (`first_peer_plus_1d` from original PDF brief) with identical locked HPs
+    if base_fp1 is not None:
+        enriched_fp1 = attach_nlp_signals_to_panel(
+            base_fp1, nlp_map, para_map, include_embeddings_in_peer_dicts=False
+        )
+        scored_fp1, _ = run_expanding_window_transfer_models(
+            enriched_fp1,
+            l2_m4=hp_trans.l2_m4,
+            l2_m5_dict=hp_trans.l2_m5_dict,
+            l2_m5_core=hp_trans.l2_m5_core,
+            l2_m5_full=hp_trans.l2_m5_full,
+            l2_m6=hp_trans.l2_m6,
+            primary_m5_variant=hp_trans.primary_m5_variant,
+            huber_delta=cfg.models.huber_delta,
+            half_life_days=half_life,
+            n_nullspace_dims=hp_trans.n_nullspace_dims,
+            embeddings_by_accession=rel_embs,
+        )
+        summary_tables["historical_test_2024_first_peer_plus_1d"] = evaluate_model_ladder(
+            filter_evaluation_slice(scored_fp1, ("historical_test",), True, 0.0)
+        )
+        summary_tables["prospective_post_cutoff_2025_2026_first_peer_plus_1d"] = evaluate_model_ladder(
+            filter_evaluation_slice(scored_fp1, ("prospective_post_cutoff_holdout",), True, 0.0)
+        )
+
     holdout_splits = ("historical_test", "prospective_post_cutoff_holdout")
-    falsification = {
+    locked_m5_l2 = (
+        hp_trans.l2_m5_core if hp_trans.primary_m5_variant == "m5_core" else hp_trans.l2_m5_full
+    )
+
+    falsification: dict[str, Any] = {
         "f1_within_quarter_sector_explanation_shuffle": run_f1_explanation_shuffle_placebo(
-            enriched, holdout_splits, n_permutations=args.permutations
+            scored_all,
+            holdout_splits,
+            n_permutations=args.permutations,
+            l2_m5=locked_m5_l2,
+            primary_m5_variant=hp_trans.primary_m5_variant,
+            half_life_days=half_life,
+            huber_delta=cfg.models.huber_delta,
         ),
-        "f2_wrong_sector_peer_rewiring": run_f2_wrong_sector_peer_placebo(enriched, holdout_splits),
-        "f3_sector_and_regime_stability": run_f3_sector_and_regime_stability(scored_all, holdout_splits),
+        "f2_wrong_sector_peer_rewiring": run_f2_wrong_sector_peer_placebo(
+            enriched_pre3,
+            holdout_splits,
+            l2_m5=locked_m5_l2,
+            primary_m5_variant=hp_trans.primary_m5_variant,
+            half_life_days=half_life,
+        ),
+        "f3_sector_and_regime_stability": run_f3_sector_and_regime_stability(
+            scored_all,
+            holdout_splits,
+            l2_m5=locked_m5_l2,
+            primary_m5_variant=hp_trans.primary_m5_variant,
+            half_life_days=half_life,
+            huber_delta=cfg.models.huber_delta,
+        ),
         "f4_peer_count_arrival_progression": run_f4_peer_arrival_progression(scored_all, holdout_splits),
     }
 
-    # Event-time arrival curve across tau in {-21, -14, -10, -7, -3, -1} days
-    u_rows = pd.read_parquet(drive / "panel" / "universe_quarters.parquet").to_dict("records")
-    r_rows = pd.read_parquet(drive / "panel" / "releases_8k_parsed.parquet").to_dict("records")
-    i1_rows = pd.read_parquet(drive / "panel" / "item1_10k_corpus.parquet").to_dict("records")
+    # Event-time arrival curve across tau in {-21, -14, -10, -7, -3, -1}d sharing ONE monthly 10-K graph cache!
+    u_rows = pd.read_parquet(panel_dir / "universe_quarters.parquet").to_dict("records")
+    r_rows = pd.read_parquet(panel_dir / "releases_8k_parsed.parquet").to_dict("records")
+    i1_rows = pd.read_parquet(panel_dir / "item1_10k_corpus.parquet").to_dict("records")
+    shared_graphs = precompute_monthly_pit_graphs(u_rows, i1_rows, cfg)
+
     event_time_curve: dict[str, Any] = {}
     for tau_off in (-21, -14, -10, -7, -3, -1):
         p_tau = assemble_point_in_time_panel(
-            u_rows, r_rows, i1_rows, cfg, clock_mode="pre_target_3d", tau_offset_days=tau_off
+            u_rows,
+            r_rows,
+            i1_rows,
+            cfg,
+            clock_mode="pre_target_3d",
+            tau_offset_days=tau_off,
+            graph_cache=shared_graphs,
         )
         b_tau, _ = run_expanding_window_baselines(
-            p_tau, huber_delta=cfg.models.huber_delta, half_life_days=cfg.models.decay_half_life_days
+            p_tau,
+            l2_own_history=l2_own,
+            l2_spillover=l2_spill,
+            huber_delta=cfg.models.huber_delta,
+            half_life_days=half_life,
         )
-        e_tau = attach_nlp_signals_to_panel(b_tau, nlp_map, para_map)
+        e_tau = attach_nlp_signals_to_panel(
+            b_tau, nlp_map, para_map, include_embeddings_in_peer_dicts=False
+        )
         s_tau, _ = run_expanding_window_transfer_models(
-            e_tau, huber_delta=cfg.models.huber_delta, half_life_days=cfg.models.decay_half_life_days
+            e_tau,
+            l2_m4=hp_trans.l2_m4,
+            l2_m5_dict=hp_trans.l2_m5_dict,
+            l2_m5_core=hp_trans.l2_m5_core,
+            l2_m5_full=hp_trans.l2_m5_full,
+            l2_m6=hp_trans.l2_m6,
+            primary_m5_variant=hp_trans.primary_m5_variant,
+            huber_delta=cfg.models.huber_delta,
+            half_life_days=half_life,
+            n_nullspace_dims=hp_trans.n_nullspace_dims,
+            embeddings_by_accession=rel_embs,
         )
-        # Score across ALL targets in holdout_splits so coverage expansion is visible over time
         sl_tau = filter_evaluation_slice(s_tau, holdout_splits, require_announced_peer=False)
-        rep_tau = evaluate_model_ladder(sl_tau, model_keys=("m1", "m3", "m5", "m6"), benchmark_key="m1", n_boot=400)
+        rep_tau = evaluate_model_ladder(
+            sl_tau, model_keys=("m1", "m3", "m5_dict", "m5", "m6"), benchmark_key="m1", n_boot=300
+        )
         act_frac = (
             sum(1 for r in sl_tau if int(r.get("num_announced_tnic_peers", 0)) > 0) / len(sl_tau)
             if sl_tau
@@ -273,10 +552,49 @@ def cmd_run_full_eval(args: argparse.Namespace) -> None:
             "actionable_fraction": round(act_frac, 4),
             "m1_mae_pp": rep_tau.get("models", {}).get("m1", {}).get("quarter_equal_mae_pp"),
             "m3_mae_pp": rep_tau.get("models", {}).get("m3", {}).get("quarter_equal_mae_pp"),
+            "m5_dict_mae_pp": rep_tau.get("models", {}).get("m5_dict", {}).get("quarter_equal_mae_pp"),
             "m5_mae_pp": rep_tau.get("models", {}).get("m5", {}).get("quarter_equal_mae_pp"),
             "m6_mae_pp": rep_tau.get("models", {}).get("m6", {}).get("quarter_equal_mae_pp"),
         }
     falsification["f5_event_time_trajectory_curve"] = event_time_curve
+
+    # F6: Empirical Look-Ahead Bias & HHI Interaction Audit (auto-loads unmasked counterfactual if available)
+    unneutered_scored: list[dict[str, Any]] | None = None
+    unmasked_pq = drive / "nlp" / "student_predictions_unmasked.parquet"
+    if unmasked_pq.exists():
+        un_nlp_map, un_rel_embs = _build_nlp_maps_from_drive(drive, df_rel, output_tag="unmasked")
+        covered_accns = set(un_rel_embs.keys()) | {
+            str(r["accession_number"]) for r in pd.read_parquet(unmasked_pq, columns=["accession_number"]).to_dict("records")
+        }
+        # Restrict counterfactual comparison to target rows whose announced peers were in the audit subset
+        sub_base = [
+            r
+            for r in base_pre3
+            if all(str(p.get("peer_8k_accession")) in covered_accns for p in (r.get("announced_peers") or []))
+        ]
+        if len(sub_base) >= 20:
+            enr_un = attach_nlp_signals_to_panel(
+                sub_base, un_nlp_map, para_map, include_embeddings_in_peer_dicts=False
+            )
+            unneutered_scored, _ = run_expanding_window_transfer_models(
+                enr_un,
+                l2_m4=hp_trans.l2_m4,
+                l2_m5_dict=hp_trans.l2_m5_dict,
+                l2_m5_core=hp_trans.l2_m5_core,
+                l2_m5_full=hp_trans.l2_m5_full,
+                l2_m6=hp_trans.l2_m6,
+                primary_m5_variant=hp_trans.primary_m5_variant,
+                huber_delta=cfg.models.huber_delta,
+                half_life_days=half_life,
+                n_nullspace_dims=hp_trans.n_nullspace_dims,
+                embeddings_by_accession=un_rel_embs,
+            )
+
+    falsification["f6_lookahead_and_structural_audit"] = run_f6_lookahead_and_regime_audit(
+        scored_all,
+        unneutered_scored_rows=unneutered_scored,
+        teacher_cutoff_iso=cfg.models.frozen_teacher_release_cutoff.isoformat(),
+    )
 
     casebook = extract_f5_wins_and_failures_casebook(scored_all, holdout_splits, top_k=25)
     zip_path = export_results_bundle(
@@ -288,7 +606,7 @@ def cmd_run_full_eval(args: argparse.Namespace) -> None:
         out_dir=drive / "results_final",
         bundle_zip_name="results_bundle.zip",
     )
-    print("[eval] Exported compact Mac-ready results bundle ->", zip_path)
+    print("[eval] Exported compact Mac-ready results bundle (with 4 figures) ->", zip_path)
     print(json.dumps(summary_tables["prospective_post_cutoff_2025_2026_all_actionable"], indent=2))
 
 
@@ -301,6 +619,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--user-agent", type=str, default=DEFAULT_USER_AGENT)
     p.add_argument("--teacher-model", type=str, default=None)
     p.add_argument("--permutations", type=int, default=1000)
+    p.add_argument("--audit-max-firms", type=int, default=80)
 
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("ingest-panel")
@@ -308,6 +627,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("run-baselines")
     sub.add_parser("run-teacher")
     sub.add_parser("run-student")
+    sub.add_parser("run-lookahead-audit")
     sub.add_parser("run-full-eval")
     return p
 
@@ -321,6 +641,7 @@ def main() -> None:
         "run-baselines": cmd_run_baselines,
         "run-teacher": cmd_run_teacher,
         "run-student": cmd_run_student,
+        "run-lookahead-audit": cmd_run_lookahead_audit,
         "run-full-eval": cmd_run_full_eval,
     }
     dispatch[args.command](args)
