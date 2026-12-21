@@ -25,7 +25,38 @@ from earnings_readthrough.deacs_schema import (
     ChannelAttribution,
     ReleaseAttributionBundle,
 )
-from earnings_readthrough.entity_neuterer import UniverseEntityGazetteer, neuter_release_text
+from earnings_readthrough.entity_neuterer import (
+    UniverseEntityGazetteer,
+    build_universe_gazetteer,
+    neuter_release_text,
+)
+
+
+def build_deacs_guided_json_schema() -> dict[str, Any]:
+    """Strict JSON Schema for vLLM guided decoding (guarantees 100% valid JSON structure)."""
+    ch_obj = {
+        "type": "object",
+        "properties": {
+            "direction": {"type": "integer", "enum": [-1, 0, 1]},
+            "prominence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+            "evidence_quote": {"type": "string"},
+        },
+        "required": ["direction", "prominence", "evidence_quote"],
+        "additionalProperties": False,
+    }
+    return {
+        "type": "object",
+        "properties": {
+            "channels": {
+                "type": "object",
+                "properties": {c: ch_obj for c in DEACS_CHANNELS},
+                "required": list(DEACS_CHANNELS),
+                "additionalProperties": False,
+            }
+        },
+        "required": ["channels"],
+        "additionalProperties": False,
+    }
 
 TEACHER_SYSTEM_PROMPT = """You are a precise financial economics annotation engine.
 Read the de-identified quarterly earnings press release excerpt below and extract ONLY explicit,
@@ -224,7 +255,17 @@ def run_teacher_annotation_colab(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     df_rel = pd.read_parquet(releases_parquet)
+    if "fetch_status" in df_rel.columns:
+        df_rel = df_rel[df_rel["fetch_status"] != "http_transient_error"]
     df_rel = df_rel[df_rel["clean_narrative"].notna()].copy()
+    peer_gazetteer = (
+        build_universe_gazetteer(
+            (str(r.get("entity_name") or ""), str(r.get("ticker") or ""))
+            for r in df_rel[["entity_name", "ticker"]].drop_duplicates().to_dict("records")
+        )
+        if neuter_entities
+        else None
+    )
 
     done_accns: set[str] = set()
     existing_shards = sorted(shard_dir.glob("shard_*.parquet"))
@@ -249,7 +290,13 @@ def run_teacher_annotation_colab(
                 trust_remote_code=False,
             )
             tokenizer = llm.get_tokenizer()
-            sampling_params = SamplingParams(temperature=0.0, max_tokens=650)
+            try:
+                from vllm.sampling_params import GuidedDecodingParams  # type: ignore[import-not-found]
+
+                guided = GuidedDecodingParams(json=build_deacs_guided_json_schema())
+                sampling_params = SamplingParams(temperature=0.0, max_tokens=650, guided_decoding=guided)
+            except Exception:
+                sampling_params = SamplingParams(temperature=0.0, max_tokens=650)
             use_vllm = True
         except ImportError:
             import torch
@@ -278,6 +325,7 @@ def run_teacher_annotation_colab(
                     entity_name=str(r.get("entity_name") or ""),
                     ticker=str(r.get("ticker") or ""),
                     neuter_entities=neuter_entities,
+                    peer_gazetteer=peer_gazetteer,
                 )
                 prep_texts.append(src_txt)
                 msgs = [

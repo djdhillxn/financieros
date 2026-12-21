@@ -115,7 +115,7 @@ def quarter_block_bootstrap_ci(
 ) -> tuple[float, float, float]:
     """Resample whole calendar quarters with replacement -> (ci_low_95, ci_high_95, two_sided_p)."""
     q = len(quarter_means)
-    if q == 0:
+    if q == 0 or n_boot <= 0:
         return 0.0, 0.0, 1.0
     if q == 1:
         return quarter_means[0], quarter_means[0], 1.0
@@ -159,7 +159,18 @@ def filter_evaluation_slice(
 
 def evaluate_model_ladder(
     rows: list[dict[str, Any]],
-    model_keys: tuple[str, ...] = ("m0", "m1", "m2", "m3", "m4", "m5", "m6"),
+    model_keys: tuple[str, ...] = (
+        "m0",
+        "m1",
+        "m2",
+        "m3",
+        "m4",
+        "m5_dict",
+        "m5_core",
+        "m5_full",
+        "m5",
+        "m6",
+    ),
     benchmark_key: str = "m3",
     n_boot: int = 5000,
 ) -> dict[str, Any]:

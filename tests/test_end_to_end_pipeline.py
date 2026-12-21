@@ -40,16 +40,26 @@ from earnings_readthrough.ingest.panel_assembler import (
     monthly_pit_graph_cutoff,
     rehydrate_panel_rows_from_tables,
 )
-from earnings_readthrough.models.baselines import run_expanding_window_baselines
+from earnings_readthrough.models.baselines import (
+    run_expanding_window_baselines,
+    tune_baseline_hyperparameters_on_validation,
+)
 from earnings_readthrough.models.nullspace import NullSpaceProjector
 from earnings_readthrough.models.transfer import (
     attach_nlp_signals_to_panel,
     extract_embeddings_by_accession,
     run_expanding_window_transfer_models,
+    tune_transfer_hyperparameters_on_validation,
 )
+from earnings_readthrough.nlp.dictionary_deacs import score_dictionary_deacs_channels
 from earnings_readthrough.nlp.sentiment_lm import score_loughran_mcdonald_sentiment
-from earnings_readthrough.nlp.student_chronobert import compute_calibrated_channel_scores
+from earnings_readthrough.nlp.student_chronobert import (
+    build_length_sorted_batch_indices,
+    compute_calibrated_channel_scores,
+    compute_per_channel_class_weights,
+)
 from earnings_readthrough.nlp.teacher_vllm import (
+    build_deacs_guided_json_schema,
     parse_and_verify_teacher_json,
     prepare_teacher_input_text,
 )
@@ -509,6 +519,266 @@ class EndToEndPipelineTests(unittest.TestCase):
         roundtrip = rehydrate_panel_rows_from_tables(t_flat, e_flat)
         self.assertEqual(len(roundtrip), len(scored_b))
         self.assertEqual(roundtrip[0]["row_id"], scored_b[0]["row_id"])
+
+    def test_phase_c_dictionary_deacs_student_class_weights_and_length_bucketing(self) -> None:
+        # 1) Zero-LLM dictionary rule baseline detects signed channels & handles negation
+        prose = (
+            "Broad-based end-market demand and customer spending accelerated strongly across regions. "
+            "However, component shortages in our supply chain created a temporary headwind. "
+            "We did not gain market share in legacy hardware."
+        )
+        d_scores = score_dictionary_deacs_channels(prose)
+        self.assertEqual(len(d_scores), 7)
+        self.assertGreater(d_scores[0], 0.25)  # c1 shared demand > 0
+        self.assertLess(d_scores[3], -0.20)  # c4 supply chain < 0
+        self.assertLessEqual(d_scores[2], 0.0)  # negated "did not gain market share" <= 0
+
+        # 2) Per-channel smoothed inverse-frequency class weights boost rare classes without exploding
+        # Channel 0 balanced; Channel 2 (c3) 92% zero (label=1), 4% neg (0), 4% pos (2)
+        labels = []
+        for i in range(100):
+            c0 = i % 3
+            c2 = 0 if i < 4 else (2 if i < 8 else 1)
+            labels.append([c0, 1, c2, 1, 1, 1, 1])
+        ch_w = compute_per_channel_class_weights(labels, num_channels=7)
+        self.assertEqual(len(ch_w), 7)
+        self.assertAlmostEqual(sum(ch_w[2]) / 3.0, 1.0, places=3)
+        self.assertGreater(ch_w[2][0], ch_w[2][1] * 2.0)  # rare -1 weighted > 2x majority 0
+        self.assertGreater(ch_w[2][2], ch_w[2][1] * 2.0)  # rare +1 weighted > 2x majority 0
+
+        # 3) Length-bucketed mini-batching covers 100% of indices without duplicates and cuts padding spread
+        rng = random.Random(99)
+        lengths = [rng.choice([400, 450, 900, 950, 1900, 2000]) for _ in range(96)]
+        batches_shuf = build_length_sorted_batch_indices(lengths, batch_size=8, shuffle=True, seed=11)
+        flat_ids = [i for b in batches_shuf for i in b]
+        self.assertEqual(sorted(flat_ids), list(range(96)))
+        avg_within_spread = sum(max(lengths[i] for i in b) - min(lengths[i] for i in b) for b in batches_shuf) / len(
+            batches_shuf
+        )
+        naive_batches = [list(range(s, s + 8)) for s in range(0, 96, 8)]
+        naive_spread = sum(max(lengths[i] for i in b) - min(lengths[i] for i in b) for b in naive_batches) / len(
+            naive_batches
+        )
+        self.assertLess(avg_within_spread, naive_spread * 0.5)
+
+        batches_eval = build_length_sorted_batch_indices(lengths, batch_size=8, shuffle=False)
+        eval_lens = [lengths[i] for b in batches_eval for i in b]
+        self.assertEqual(eval_lens, sorted(eval_lens, reverse=True))
+
+        # 4) Guided JSON schema covers all 7 DEACS channels
+        schema = build_deacs_guided_json_schema()
+        self.assertEqual(len(schema["properties"]["channels"]["properties"]), 7)
+
+    def test_phase_c_validation_locked_tuning_holdout_immunity_and_9_model_hierarchy_signs(self) -> None:
+        """Prove validation tuning is 100% immune to 2024/2025 holdout mutations, verify the 9-model
+        ladder (M0 -> M5_dict -> M5_core -> M5_full -> M6), and check learned economic signs (+/-/damp).
+        """
+        import copy
+
+        root = Path(__file__).resolve().parents[1]
+        cfg = load_protocol(root / "configs" / "protocol_v1.toml")
+        rng = random.Random(2027)
+
+        firms = [
+            ("0001", "AIR1", 4512, "airlines_transport", "passenger airline aircraft aviation cabin carrier " * 25),
+            ("0002", "AIR2", 4512, "airlines_transport", "passenger airline aircraft aviation cabin carrier " * 25),
+            ("0003", "CHP1", 3674, "semis_hardware", "semiconductor silicon wafer chip transistor foundry " * 25),
+            ("0004", "CHP2", 3674, "semis_hardware", "semiconductor silicon wafer chip transistor foundry " * 25),
+        ]
+        item1_rows = [{"cik": cik, "filing_date": "2016-02-01", "item1_text": txt} for cik, _, _, _, txt in firms]
+
+        q_ends = [
+            date(yr, m, 30 if m in (6, 9) else 31)
+            for yr in range(2017, 2026)
+            for m in (3, 6, 9, 12)
+            if not (yr == 2025 and m == 12)
+        ]
+
+        universe_rows, release_rows, nlp_map = [], [], {}
+        for q_idx, pe in enumerate(q_ends):
+            split_name = cfg.splits.assign_split(pe)
+            for pair_idx in (0, 1):
+                early = firms[pair_idx * 2]
+                late = firms[pair_idx * 2 + 1]
+                # Cycle across 3 economic regimes: 0=shared demand (+0.8), 1=competitive share (-0.8), 2=inorganic M&A (0.0)
+                regime = (q_idx + pair_idx) % 3
+                peer_shock = rng.choice([-9.0, -6.0, 6.0, 9.0])
+                base_g = 5.0
+                early_yoy = base_g + peer_shock
+                if regime == 0:
+                    late_yoy = base_g + 0.80 * peer_shock + rng.gauss(0, 0.3)
+                elif regime == 1:
+                    late_yoy = base_g - 0.80 * peer_shock + rng.gauss(0, 0.3)
+                else:
+                    late_yoy = base_g + 0.0 * peer_shock + rng.gauss(0, 0.3)
+
+                for is_late, f_info, yoy_val in ((False, early, early_yoy), (True, late, late_yoy)):
+                    cik, tkr, sic, sec, _ = f_info
+                    f_dt = pe + timedelta(days=24 if is_late else 11)
+                    accn = f"{cik}-{pe.isoformat()}"
+                    universe_rows.append(
+                        {
+                            "cik": cik,
+                            "ticker": tkr,
+                            "entity_name": tkr,
+                            "sic": sic,
+                            "sector": sec,
+                            "period_start": (pe - timedelta(days=90)).isoformat(),
+                            "period_end": pe.isoformat(),
+                            "duration_days": 90,
+                            "fiscal_quarter_hint": f"Q{(pe.month - 1)//3 + 1}",
+                            "split_name": split_name,
+                            "trailing_4q_revenue_usd_pit": 2_000_000_000.0,
+                            "xbrl_revenue_usd": 500_000_000.0,
+                            "xbrl_prior_year_usd": 470_000_000.0,
+                            "xbrl_yoy_growth_pp": yoy_val,
+                            "xbrl_first_filed_date": f_dt.isoformat(),
+                            "xbrl_source_form": "10-Q",
+                            "xbrl_source_accn": accn,
+                            "xbrl_concept": "Revenues",
+                            "xbrl_derivation": "standalone_3m",
+                            "eight_k_accession": accn,
+                            "eight_k_filing_date": f_dt.isoformat(),
+                            "eight_k_acceptance_et": f"{f_dt.isoformat()}T08:00:00-04:00",
+                            "eight_k_report_date": f_dt.isoformat(),
+                            "eight_k_primary_doc": "8k.htm",
+                            "prelim_8k_date": None,
+                            "ten_qk_filing_date": f_dt.isoformat(),
+                            "ten_qk_acceptance_et": f"{f_dt.isoformat()}T17:00:00-04:00",
+                            "latest_10k_accession_pit": f"10k-{cik}",
+                            "latest_10k_filing_date_pit": "2016-02-01",
+                        }
+                    )
+                    release_rows.append(
+                        {
+                            "accession_number": accn,
+                            "filing_date": f_dt.isoformat(),
+                            "item202_issue_date": f_dt.isoformat(),
+                            "ex99_dateline_date": f_dt.isoformat(),
+                            "ex99_table_revenue_usd": 500_000_000.0,
+                            "ex99_table_yoy_pp": yoy_val,
+                            "organic_or_cc_growth_pp": None,
+                            "guidance_midpoint": None,
+                            "guidance_low": None,
+                            "guidance_high": None,
+                            "guidance_unit": None,
+                        }
+                    )
+                    s_dir = 1.0 if peer_shock > 0 else -1.0
+                    deacs = [0.0] * 7
+                    if regime == 0:
+                        deacs[0] = 0.9 * s_dir
+                        prose = (
+                            "End-market demand and customer spending increased strongly across markets."
+                            if s_dir > 0
+                            else "End-market demand and customer spending declined amid macro weakness."
+                        )
+                    elif regime == 1:
+                        deacs[2] = 0.9 * s_dir
+                        # Give phrase rules explicit market-share keywords on half of rivalry cases, subtle prose on the other half
+                        if q_idx % 2 == 0:
+                            prose = (
+                                "We gained market share and captured competitive wins from rivals."
+                                if s_dir > 0
+                                else "We lost market share due to intense competitive pressure."
+                            )
+                        else:
+                            prose = "Customer platform migrations favored our architecture over alternatives."
+                    else:
+                        deacs[5] = 0.9 * s_dir
+                        prose = (
+                            "GAAP revenue benefited from the recent acquisition of a subsidiary."
+                            if s_dir > 0
+                            else "GAAP revenue declined due to a business divestiture and currency translation."
+                        )
+
+                    nlp_map[accn] = {
+                        "clean_narrative": prose,
+                        "lm_net_sentiment": 0.4 * s_dir,
+                        "lm_unc_pct": 0.2,
+                        "student_tone": 0.4 * s_dir,
+                        **{f"stu_{c}_score": deacs[idx] for idx, c in enumerate(cfg.deacs_channels)},
+                        "release_embedding": [deacs[0], deacs[2], deacs[5], rng.gauss(0, 0.05)],
+                        "driver_span_embedding": [1.0, 0.0, 0.0, 0.0],
+                    }
+
+        panel = assemble_point_in_time_panel(universe_rows, release_rows, item1_rows, cfg)
+
+        # 1) Strict Holdout Immunity Proof: mutating 2024 & 2025 holdout y_target_pp to +99,999.0
+        #    cannot change a single digit of validation-tuned hyperparameters!
+        hp_base = tune_baseline_hyperparameters_on_validation(
+            panel, min_warmup_quarters=3, l2_own_grid=(0.5, 2.0), l2_spill_grid=(1.0, 10.0), half_life_grid=(14.0,)
+        )
+        poisoned_panel = copy.deepcopy(panel)
+        for r in poisoned_panel:
+            if r["split_name"] in ("historical_test", "prospective_post_cutoff_holdout"):
+                r["y_target_pp"] = 99999.0
+        hp_base_poisoned = tune_baseline_hyperparameters_on_validation(
+            poisoned_panel,
+            min_warmup_quarters=3,
+            l2_own_grid=(0.5, 2.0),
+            l2_spill_grid=(1.0, 10.0),
+            half_life_grid=(14.0,),
+        )
+        self.assertEqual(hp_base, hp_base_poisoned)
+
+        base_scored, _ = run_expanding_window_baselines(
+            panel,
+            min_warmup_quarters=3,
+            l2_own_history=hp_base.l2_own_history,
+            l2_spillover=hp_base.l2_spillover,
+            half_life_days=hp_base.half_life_days,
+        )
+        enriched = attach_nlp_signals_to_panel(base_scored, nlp_map)
+
+        hp_trans = tune_transfer_hyperparameters_on_validation(
+            enriched,
+            half_life_days=hp_base.half_life_days,
+            l2_grid=(0.5, 4.0, 20.0),
+            nullspace_dims_grid=(2,),
+        )
+        poisoned_enriched = copy.deepcopy(enriched)
+        for r in poisoned_enriched:
+            if r["split_name"] in ("historical_test", "prospective_post_cutoff_holdout"):
+                r["y_target_pp"] = -88888.0
+        hp_trans_poisoned = tune_transfer_hyperparameters_on_validation(
+            poisoned_enriched,
+            half_life_days=hp_base.half_life_days,
+            l2_grid=(0.5, 4.0, 20.0),
+            nullspace_dims_grid=(2,),
+        )
+        self.assertEqual(hp_trans, hp_trans_poisoned)
+
+        # 2) Run locked single-shot out-of-sample evaluation on 2024 + 2025 holdout splits
+        scored_all, diag = run_expanding_window_transfer_models(
+            enriched,
+            l2_m4=hp_trans.l2_m4,
+            l2_m5_dict=hp_trans.l2_m5_dict,
+            l2_m5_core=hp_trans.l2_m5_core,
+            l2_m5_full=hp_trans.l2_m5_full,
+            l2_m6=hp_trans.l2_m6,
+            primary_m5_variant=hp_trans.primary_m5_variant,
+            half_life_days=hp_base.half_life_days,
+            n_nullspace_dims=hp_trans.n_nullspace_dims,
+        )
+        holdout_sl = filter_evaluation_slice(
+            scored_all, ("historical_test", "prospective_post_cutoff_holdout"), require_announced_peer=True
+        )
+        rep = evaluate_model_ladder(holdout_sl, benchmark_key="m3", n_boot=200)
+        for mk in ("m0", "m1", "m2", "m3", "m4", "m5_dict", "m5_core", "m5_full", "m5", "m6"):
+            self.assertIn(mk, rep["models"])
+
+        mae_m3 = rep["models"]["m3"]["quarter_equal_mae_pp"]
+        mae_dict = rep["models"]["m5_dict"]["quarter_equal_mae_pp"]
+        mae_core = rep["models"]["m5_core"]["quarter_equal_mae_pp"]
+        self.assertLess(mae_dict, mae_m3)  # Zero-LLM phrase rules beat explanation-blind M3
+        self.assertLess(mae_core, mae_dict)  # Neural DEACS gate beats zero-LLM phrase rules
+
+        # 3) Verify learned M5_core coefficients satisfy economic sign predictions
+        core_coefs = diag["last_fold_m5_core_coefs"]
+        self.assertGreater(core_coefs["core_shared_demand_pricing_gate"], 0.0)
+        self.assertLess(core_coefs["core_competitive_idiosyncratic_gate"], 0.0)
+        self.assertGreater(len(diag["fold_coef_history"]), 5)
 
 
 if __name__ == "__main__":
