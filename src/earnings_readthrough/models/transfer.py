@@ -62,12 +62,30 @@ M5_FEATURE_NAMES: tuple[str, ...] = (
 )
 
 
+def extract_embeddings_by_accession(
+    nlp_by_accession: dict[str, dict[str, Any]],
+) -> dict[str, list[float]]:
+    """Extract compact unique-accession `release_embedding` lookup table (zero per-edge duplication)."""
+    out: dict[str, list[float]] = {}
+    for acc, sig in nlp_by_accession.items():
+        emb = sig.get("release_embedding")
+        if emb is not None:
+            out[str(acc)] = emb
+    return out
+
+
 def attach_nlp_signals_to_panel(
     panel_rows: list[dict[str, Any]],
     nlp_by_accession: dict[str, dict[str, Any]],
     item1_para_embs_by_accession: dict[str, list[list[float]]] | None = None,
+    include_embeddings_in_peer_dicts: bool = True,
 ) -> list[dict[str, Any]]:
-    """Enrich each announced peer record inside panel_rows with sentiment, DEACS scores, and embeddings."""
+    """Enrich each announced peer record inside panel_rows with sentiment, DEACS scores, and routed weights.
+
+    Pass `include_embeddings_in_peer_dicts=False` alongside `embeddings_by_accession` in
+    `run_expanding_window_transfer_models` when serializing large panels to avoid duplicating
+    768-float embedding lists across peer edges.
+    """
     enriched_rows: list[dict[str, Any]] = []
     for r in panel_rows:
         rc = dict(r)
@@ -89,7 +107,10 @@ def attach_nlp_signals_to_panel(
             pc["student_tone"] = float(sig.get("student_tone", 0.0))
             ch_vec = [float(sig.get(f"stu_{c}_score", sig.get(f"{c}_score", 0.0))) for c in DEACS_CHANNELS]
             pc["deacs_scores"] = ch_vec
-            pc["release_embedding"] = sig.get("release_embedding")
+            if include_embeddings_in_peer_dicts and sig.get("release_embedding") is not None:
+                pc["release_embedding"] = sig.get("release_embedding")
+            else:
+                pc.pop("release_embedding", None)
 
             span_emb = sig.get("driver_span_embedding")
             w_lex = float(pc["w_tnic"])
@@ -235,10 +256,22 @@ def _build_peer_nuisance_row(peer: dict[str, Any], sector: str) -> list[float]:
     ]
 
 
+def _resolve_peer_embedding(
+    peer: dict[str, Any],
+    embeddings_by_accession: dict[str, list[float]] | None,
+) -> list[float] | None:
+    if embeddings_by_accession is not None:
+        acc = str(peer.get("peer_8k_accession") or "")
+        if acc in embeddings_by_accession:
+            return embeddings_by_accession[acc]
+    return peer.get("release_embedding")
+
+
 def build_m6_nullspace_extra_features(
     row: dict[str, Any],
     projector: NullSpaceProjector,
     half_life_days: float = 14.0,
+    embeddings_by_accession: dict[str, list[float]] | None = None,
 ) -> list[float]:
     """Compute null-space projected ChronoBERT coordinates gated by peer surprise."""
     k_dim = projector.n_pls_directions
@@ -256,7 +289,7 @@ def build_m6_nullspace_extra_features(
     acc = [0.0] * k_dim
     for w, p in zip(weights, peers):
         srs = float(p["peer_srs"])
-        coords = projector.extract_nullspace_pls_scores(p.get("release_embedding"))
+        coords = projector.extract_nullspace_pls_scores(_resolve_peer_embedding(p, embeddings_by_accession))
         for idx in range(k_dim):
             acc[idx] += w * srs * coords[idx]
     return [sigma_i * (v / denom) for v in acc]
@@ -271,6 +304,7 @@ def run_expanding_window_transfer_models(
     half_life_days: float = 14.0,
     n_nullspace_dims: int = 4,
     min_train_rows: int = 12,
+    embeddings_by_accession: dict[str, list[float]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Generate strictly out-of-sample expanding-window predictions for M4, M5, and M6."""
     by_q: dict[str, list[dict[str, Any]]] = {}
@@ -311,7 +345,7 @@ def run_expanding_window_transfer_models(
                 )
                 sec = str(hr.get("sector", ""))
                 for p in hr.get("announced_peers") or []:
-                    emb = p.get("release_embedding")
+                    emb = _resolve_peer_embedding(p, embeddings_by_accession)
                     if emb and float(p.get("w_tnic", 0.0)) > 0.0 and abs(float(p.get("peer_srs", 0.0))) >= 0.25:
                         tr_embs.append(emb)
                         tr_nuis.append(_build_peer_nuisance_row(p, sec))
@@ -329,7 +363,7 @@ def run_expanding_window_transfer_models(
             x_m5_tr = [build_m5_feature_vector(hr, half_life_days, use_routed_weights=False) for hr in elig_tr]
             x_m6_tr = [
                 build_m5_feature_vector(hr, half_life_days, use_routed_weights=True)
-                + build_m6_nullspace_extra_features(hr, projector, half_life_days)
+                + build_m6_nullspace_extra_features(hr, projector, half_life_days, embeddings_by_accession)
                 for hr in elig_tr
             ]
 
@@ -354,7 +388,7 @@ def run_expanding_window_transfer_models(
             rev_m6 = mdl_m6.predict(
                 [
                     build_m5_feature_vector(r, half_life_days, use_routed_weights=True)
-                    + build_m6_nullspace_extra_features(r, projector, half_life_days)
+                    + build_m6_nullspace_extra_features(r, projector, half_life_days, embeddings_by_accession)
                     for r in cur_rows
                 ]
             )

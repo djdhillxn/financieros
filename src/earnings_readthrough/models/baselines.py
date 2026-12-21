@@ -94,10 +94,14 @@ def compute_peer_numerical_spillover_features(
         if raw_w <= 0.0:
             continue
         p_cik = str(p["peer_cik"])
+        p_pe = str(p.get("peer_period_end") or "")
         p_yoy = float(p["peer_as_announced_yoy_pp"])
 
-        # Look up peer's own pre-season M1 expectation and trailing sigma_j
-        if (p_cik, cal_q) in m1_baseline_by_cik_q:
+        # Look up peer's own pre-season M1 expectation keyed strictly by (peer_cik, peer_period_end)
+        # so cross-month staggered bellwethers (e.g., June-30 -> July-31) resolve their exact M1 expectation!
+        if (p_cik, p_pe) in m1_baseline_by_cik_q:
+            p_m1_hat, sigma_j = m1_baseline_by_cik_q[(p_cik, p_pe)]
+        elif (p_cik, cal_q) in m1_baseline_by_cik_q:
             p_m1_hat, sigma_j = m1_baseline_by_cik_q[(p_cik, cal_q)]
         else:
             p_m1_hat, sigma_j = float(row["prior_sic3_median_pp"]), sigma_i
@@ -228,7 +232,9 @@ def run_expanding_window_baselines(
             if preds_lgbm is not None:
                 rc["pred_m1_lgbm_pp"] = round(preds_lgbm[idx], 4)
             rc["is_warmup_quarter"] = q_idx < min_warmup_quarters
-            m1_lookup[(str(r["cik"]), cal_q)] = (preds_m1[idx], float(r["sigma_i_pp"]))
+            m1_entry = (preds_m1[idx], float(r["sigma_i_pp"]))
+            m1_lookup[(str(r["cik"]), str(r["period_end"])[:10])] = m1_entry
+            m1_lookup[(str(r["cik"]), cal_q)] = m1_entry
             stage1_rows.append(rc)
 
         history_pool.extend(cur_rows)
@@ -261,8 +267,12 @@ def run_expanding_window_baselines(
             for p in r.get("announced_peers") or []:
                 pc = dict(p)
                 p_cik = str(pc["peer_cik"])
+                p_pe = str(pc.get("peer_period_end") or "")
                 p_m1, sig_j = m1_lookup.get(
-                    (p_cik, cal_q), (float(r["prior_sic3_median_pp"]), float(r["sigma_i_pp"]))
+                    (p_cik, p_pe),
+                    m1_lookup.get(
+                        (p_cik, cal_q), (float(r["prior_sic3_median_pp"]), float(r["sigma_i_pp"]))
+                    ),
                 )
                 srs_raw = (float(pc["peer_as_announced_yoy_pp"]) - p_m1) / max(sig_j, 1.0)
                 pc["peer_m1_expectation_pp"] = round(p_m1, 4)
