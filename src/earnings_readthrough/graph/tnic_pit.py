@@ -21,6 +21,7 @@ from collections import Counter
 import csv
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+import json
 import math
 from pathlib import Path
 import random
@@ -94,19 +95,29 @@ def anonymize_item1_company_identifiers(
     text: str,
     entity_name: str = "",
     ticker: str = "",
+    historical_names: tuple[str, ...] = (),
 ) -> str:
-    """Strip the registrant's own brand names and ticker symbol from 10-K Item 1 text."""
-    if not text or not (entity_name or ticker):
+    """Strip the registrant's own current and historical brand names and ticker symbol from 10-K Item 1 text."""
+    if not text or not (entity_name or ticker or historical_names):
         return text
-    pats, _ = extract_self_aliases_and_patterns(
-        entity_name=entity_name,
-        ticker=ticker,
-        header_sample=text[:2000],
-        include_ambiguous_self_root=False,
-    )
     out = text
-    for pat in pats:
-        out = pat.sub(" ", out)
+    names_to_strip = [n for n in (entity_name, *historical_names) if n]
+    if not names_to_strip and ticker:
+        names_to_strip = [""]
+    seen_names: set[str] = set()
+    for idx, nm in enumerate(names_to_strip):
+        key = nm.strip().lower()
+        if idx > 0 and key in seen_names:
+            continue
+        seen_names.add(key)
+        pats, _ = extract_self_aliases_and_patterns(
+            entity_name=nm,
+            ticker=ticker if idx == 0 else "",
+            header_sample=text[:2000] if idx == 0 else "",
+            include_ambiguous_self_root=False,
+        )
+        for pat in pats:
+            out = pat.sub(" ", out)
     return out
 
 
@@ -284,7 +295,7 @@ def build_pit_competitor_graph(
     anonymize_names: bool = False,
 ) -> PointInTimeGraphSnapshot:
     """Construct the OpenTNIC-PIT competitor network strictly from 10-Ks filed <= as_of_date."""
-    latest_by_cik: dict[str, tuple[str, str, str, str]] = {}
+    latest_by_cik: dict[str, tuple[str, str, str, str, tuple[str, ...]]] = {}
     cutoff_iso = as_of_date.isoformat()
     min_iso = (
         (as_of_date - timedelta(days=max_10k_age_days)).isoformat()
@@ -301,11 +312,19 @@ def build_pit_competitor_graph(
             continue
         prev = latest_by_cik.get(cik)
         if prev is None or fdate >= prev[0]:
+            hist_names: tuple[str, ...] = ()
+            raw_hist = row.get("all_historical_names_json")
+            if raw_hist and isinstance(raw_hist, str):
+                try:
+                    hist_names = tuple(str(x) for x in json.loads(raw_hist) if x)
+                except json.JSONDecodeError:
+                    hist_names = ()
             latest_by_cik[cik] = (
                 fdate,
                 str(txt),
                 str(row.get("entity_name") or ""),
                 str(row.get("ticker") or ""),
+                hist_names,
             )
 
     ciks = sorted(latest_by_cik.keys())
@@ -316,8 +335,12 @@ def build_pit_competitor_graph(
     family_roots: list[str] = [_corporate_family_root(latest_by_cik[c][2]) for c in ciks]
     raw_counters: list[Counter[str]] = []
     for c in ciks:
-        _, raw_txt, ename, tkr = latest_by_cik[c]
-        clean_txt = anonymize_item1_company_identifiers(raw_txt, ename, tkr) if anonymize_names else raw_txt
+        _, raw_txt, ename, tkr, h_names = latest_by_cik[c]
+        clean_txt = (
+            anonymize_item1_company_identifiers(raw_txt, ename, tkr, historical_names=h_names)
+            if anonymize_names
+            else raw_txt
+        )
         raw_counters.append(tokenize_item1_product_words(clean_txt, ngram_max=ngram_max))
 
     doc_freq: Counter[str] = Counter()

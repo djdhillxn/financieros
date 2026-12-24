@@ -19,7 +19,7 @@ Addresses five empirical SEC `companyfacts` and financial-vintage pitfalls:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 DEFAULT_REVENUE_CONCEPTS: tuple[str, ...] = (
@@ -76,6 +76,7 @@ class QuarterlyRevenueRecord:
     is_recast_denominator: bool = False
     recast_wedge_pp: float | None = None
     has_discontinued_ops_tag: bool = False
+    is_backfilled_comparative_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -93,6 +94,7 @@ class FirstReleaseReconciliationResult:
     recast_wedge_pp: float | None
     dollar_diff_pct: float | None
     yoy_diff_pp: float | None
+    orig_vintage_yoy_pp: float | None = None
 
 
 def _is_original_form(form: str) -> int:
@@ -207,6 +209,7 @@ def extract_quarterly_revenues(
     quarter_records: dict[date, QuarterlyRevenueRecord] = {}
     for end_d, (f, deriv) in q_spans.items():
         fp_hint = f.fp if f.fp in {"Q1", "Q2", "Q3", "Q4"} else "Q?"
+        is_backfilled = (f.filed - f.end).days > 200
         quarter_records[end_d] = QuarterlyRevenueRecord(
             period_start=f.start,
             period_end=f.end,
@@ -219,12 +222,15 @@ def extract_quarterly_revenues(
             concept=f.concept,
             derivation=deriv,
             has_discontinued_ops_tag=(f.accn in disc_ops_accns),
+            is_backfilled_comparative_only=is_backfilled,
         )
 
     derived_q4_meta: dict[date, tuple[RawSpanFact, RawSpanFact]] = {}
-    for fy in sorted(fy_spans, key=lambda x: (x.end, x.filed)):
-        if fy.end in quarter_records:
-            continue
+    for fy in sorted(fy_spans, key=lambda x: (x.end, x.filed, _is_original_form(x.form), x.concept_rank)):
+        existing_q = quarter_records.get(fy.end)
+        if existing_q is not None and (existing_q.first_filed_date - fy.end).days <= 135:
+            if existing_q.derivation != "derived_fy_minus_9m_ytd" or existing_q.first_filed_date <= fy.filed:
+                continue
         candidates_9m = ytd9_by_start.get(fy.start, [])
         if not candidates_9m:
             continue
@@ -241,6 +247,10 @@ def extract_quarterly_revenues(
         if q4_val <= 0:
             continue
         eff_filed = max(fy.filed, y9.filed)
+        # Only replace an existing 3M span when the 3M span was a late (>135d) comparative footnote
+        # tag filed strictly after the contemporaneous FY - 9M_YTD 10-K (+14d same-cycle grace).
+        if existing_q is not None and existing_q.first_filed_date <= eff_filed + timedelta(days=14):
+            continue
         quarter_records[fy.end] = QuarterlyRevenueRecord(
             period_start=q4_start,
             period_end=fy.end,
@@ -253,6 +263,7 @@ def extract_quarterly_revenues(
             concept=fy.concept,
             derivation="derived_fy_minus_9m_ytd",
             has_discontinued_ops_tag=(fy.accn in disc_ops_accns or y9.accn in disc_ops_accns),
+            is_backfilled_comparative_only=((eff_filed - fy.end).days > 200),
         )
         derived_q4_meta[fy.end] = (fy, y9)
 
@@ -304,6 +315,8 @@ def extract_quarterly_revenues(
                 if 350 <= (y9_f.end - sf.end).days <= 378
                 and q3_ytd_duration[0] <= sf.duration_days <= q3_ytd_duration[1]
             ]
+            fy_comps.sort(key=lambda sf: abs((fy_f.end - sf.end).days - 365))
+            y9_comps.sort(key=lambda sf: abs((y9_f.end - sf.end).days - 365))
             if fy_comps and y9_comps and fy_comps[0].start == y9_comps[0].start:
                 cand_q4_prior = fy_comps[0].val - y9_comps[0].val
                 if cand_q4_prior > 0:
@@ -357,6 +370,7 @@ def extract_quarterly_revenues(
                 is_recast_denominator=is_recast,
                 recast_wedge_pp=recast_wedge,
                 has_discontinued_ops_tag=rec.has_discontinued_ops_tag,
+                is_backfilled_comparative_only=rec.is_backfilled_comparative_only,
             )
         )
 
@@ -418,20 +432,21 @@ def reconcile_first_release_and_xbrl(
                 None,
             )
 
-    def _compute_recast(cur_v: float, pri_v: float) -> tuple[float, bool, float | None]:
+    def _compute_recast(cur_v: float, pri_v: float) -> tuple[float, bool, float | None, float | None]:
         yoy_v = round(100.0 * (cur_v - pri_v) / pri_v, 4)
         is_rec = False
         wedge_v: float | None = None
+        orig_yoy: float | None = None
         if xbrl_orig_prior_usd is not None and xbrl_orig_prior_usd > 0:
             orig_yoy = round(100.0 * (cur_v - xbrl_orig_prior_usd) / xbrl_orig_prior_usd, 4)
             wedge_v = round(yoy_v - orig_yoy, 4)
             if 100.0 * abs(pri_v - xbrl_orig_prior_usd) / xbrl_orig_prior_usd > recast_flag_threshold_pct:
                 is_rec = True
-        return yoy_v, is_rec, wedge_v
+        return yoy_v, is_rec, wedge_v, orig_yoy
 
     if has_clean_ex99:
         assert ex99_current_usd is not None and ex99_prior_usd is not None
-        ex99_yoy, is_rec, wedge_v = _compute_recast(ex99_current_usd, ex99_prior_usd)
+        ex99_yoy, is_rec, wedge_v, orig_yoy_v = _compute_recast(ex99_current_usd, ex99_prior_usd)
 
         if xbrl_current_usd is not None and xbrl_current_usd > 0:
             d_diff_pct = round(100.0 * abs(ex99_current_usd - xbrl_current_usd) / xbrl_current_usd, 4)
@@ -450,6 +465,7 @@ def reconcile_first_release_and_xbrl(
                     wedge_v,
                     d_diff_pct,
                     y_diff_pp,
+                    orig_yoy_v,
                 )
 
             # If Q4 XBRL was derived via FY - 9M_YTD and has discontinued ops (or recast prior year),
@@ -467,6 +483,7 @@ def reconcile_first_release_and_xbrl(
                     wedge_v,
                     d_diff_pct,
                     y_diff_pp,
+                    orig_yoy_v,
                 )
 
             return FirstReleaseReconciliationResult(
@@ -481,6 +498,7 @@ def reconcile_first_release_and_xbrl(
                 wedge_v,
                 d_diff_pct,
                 y_diff_pp,
+                orig_yoy_v,
             )
 
         return FirstReleaseReconciliationResult(
@@ -495,25 +513,31 @@ def reconcile_first_release_and_xbrl(
             wedge_v,
             None,
             None,
+            orig_yoy_v,
         )
 
-    # Fallback when EX-99 table is unavailable: only permit XBRL if non-Q4 (or Q4 3M not required)
-    # and NOT an unverified Q4 discontinued-ops FY - 9M_YTD subtraction!
-    if fiscal_quarter_hint == "Q4" and require_q4_3m_table and xbrl_derivation == "derived_fy_minus_9m_ytd":
-        if xbrl_has_discontinued_ops:
-            return FirstReleaseReconciliationResult(
-                False,
-                "q4_disc_ops_fy_minus_9m_without_ex99_3m_table",
-                "quarantined",
-                None,
-                None,
-                None,
-                xbrl_orig_prior_usd,
-                False,
-                None,
-                None,
-                None,
-            )
+    # Fallback when EX-99 table is unavailable: in V2 (`require_q4_3m_table=True`), Q4 requires a
+    # separate 3-month comparative table and NEVER falls back to `FY - 9M_YTD` XBRL subtraction.
+    if require_q4_3m_table and xbrl_derivation == "derived_fy_minus_9m_ytd":
+        q4_reason = (
+            "q4_disc_ops_fy_minus_9m_without_ex99_3m_table"
+            if xbrl_has_discontinued_ops
+            else "q4_requires_separate_3m_table_got_fy_minus_9m"
+        )
+        return FirstReleaseReconciliationResult(
+            False,
+            q4_reason,
+            "quarantined",
+            None,
+            None,
+            None,
+            xbrl_orig_prior_usd,
+            False,
+            None,
+            None,
+            None,
+            None,
+        )
 
     if (
         xbrl_current_usd is not None
@@ -521,7 +545,7 @@ def reconcile_first_release_and_xbrl(
         and xbrl_prior_usd is not None
         and xbrl_prior_usd > 0
     ):
-        x_yoy, is_rec, wedge_v = _compute_recast(xbrl_current_usd, xbrl_prior_usd)
+        x_yoy, is_rec, wedge_v, orig_yoy_v = _compute_recast(xbrl_current_usd, xbrl_prior_usd)
         return FirstReleaseReconciliationResult(
             True,
             None,
@@ -534,6 +558,7 @@ def reconcile_first_release_and_xbrl(
             wedge_v,
             None,
             None,
+            orig_yoy_v,
         )
 
     return FirstReleaseReconciliationResult(

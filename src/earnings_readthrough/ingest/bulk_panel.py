@@ -33,7 +33,29 @@ from earnings_readthrough.pit_clock import parse_edgar_acceptance_et
 from earnings_readthrough.xbrl_engine import QuarterlyRevenueRecord, extract_quarterly_revenues
 
 FOREIGN_PRIVATE_ISSUER_FORMS = frozenset({"20-F", "20-F/A", "40-F", "40-F/A", "6-K", "6-K/A"})
+DEREGISTRATION_FORMS = frozenset({"15-12B", "15-12G", "15-15D", "15", "25", "25-NSE"})
 EARNINGS_OR_PRELIM_8K_ITEMS = ("2.02", "7.01", "8.01")
+
+US_STATE_AND_TERRITORY_CODES = frozenset(
+    {
+        "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA", "HI", "ID", "IL", "IN", "IA",
+        "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ",
+        "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT",
+        "VA", "WA", "WV", "WI", "WY", "DC", "PR", "VI", "GU", "AS", "MP", "US", "X1",
+    }
+)
+
+GENERIC_FIRST_NAME_TOKENS = frozenset(
+    {
+        "american", "general", "united", "national", "international", "applied", "advanced",
+        "western", "eastern", "northern", "southern", "pacific", "atlantic", "standard",
+        "universal", "precision", "global", "first", "us", "usa", "texas", "california",
+        "continental", "industrial", "electronic", "electronics", "medical", "scientific",
+        "digital", "integrated", "micro", "power", "clean", "green", "smart", "new",
+        "north", "south", "east", "west", "central", "allied", "consolidated", "premier",
+        "summit", "apex", "pioneer", "liberty", "heritage",
+    }
+)
 
 SEC_SUBMISSIONS_ZIP_URL = "https://www.sec.gov/Archives/edgar/daily-index/bulkdata/submissions.zip"
 SEC_COMPANYFACTS_ZIP_URL = "https://www.sec.gov/Archives/edgar/daily-index/xbrl/companyfacts.zip"
@@ -54,6 +76,8 @@ class FilingIndexEntry:
     primary_document: str
     items: str
     matched_period_end: str | None = None
+    reference_quarterly_revenue_usd: float | None = None
+    all_historical_names_json: str = "[]"
 
 
 @dataclass(frozen=True)
@@ -88,9 +112,17 @@ class FirmQuarterIndexRow:
     latest_10k_accession_pit: str | None
     latest_10k_filing_date_pit: str | None
     candidate_8k_accessions_json: str = "[]"
+    interim_guidance_8k_accessions_json: str = "[]"
     xbrl_orig_prior_year_usd: float | None = None
+    xbrl_orig_vintage_yoy_pp: float | None = None
     xbrl_is_recast_denominator: bool = False
     xbrl_recast_wedge_pp: float | None = None
+    xbrl_has_discontinued_ops: bool = False
+    state_of_incorporation: str = ""
+    is_us_incorporated: bool = True
+    terminal_deregistration_date: str | None = None
+    all_historical_names_json: str = "[]"
+    corporate_family_duplicate_of_cik: str | None = None
 
 
 def download_bulk_zip_if_needed(
@@ -112,6 +144,86 @@ def download_bulk_zip_if_needed(
     tmp_path.replace(dest)
     print(f"[bulk] Finished {dest.name} ({dest.stat().st_size / 1e9:.2f} GB)")
     return dest
+
+
+def resolve_entity_name_at_date(main_sub: dict[str, Any], as_of_d: date) -> str:
+    """Resolve the point-in-time legal registrant name active on `as_of_d` via `formerNames`."""
+    cur_name = str(main_sub.get("name") or "").strip()
+    former_list = main_sub.get("formerNames") or []
+    if not isinstance(former_list, list) or not former_list:
+        return cur_name
+
+    candidates: list[tuple[date, date, str]] = []
+    for entry in former_list:
+        if not isinstance(entry, dict):
+            continue
+        nm = str(entry.get("name") or "").strip()
+        to_s = str(entry.get("to") or "")[:10]
+        from_s = str(entry.get("from") or "")[:10]
+        if not nm or len(to_s) < 10:
+            continue
+        try:
+            to_d = date.fromisoformat(to_s)
+            from_d = date.fromisoformat(from_s) if len(from_s) == 10 else date(1900, 1, 1)
+        except ValueError:
+            continue
+        if as_of_d <= to_d:
+            candidates.append((to_d, from_d, nm))
+
+    if candidates:
+        candidates.sort(key=lambda x: (x[0], x[1]))
+        return candidates[0][2]
+    return cur_name
+
+
+def all_entity_names_for_cik(main_sub: dict[str, Any]) -> list[str]:
+    """Return deduplicated current + historical legal names for comprehensive de-identification."""
+    names: list[str] = []
+    seen: set[str] = set()
+    cur = str(main_sub.get("name") or "").strip()
+    if cur:
+        names.append(cur)
+        seen.add(cur.lower())
+    for entry in main_sub.get("formerNames") or []:
+        if isinstance(entry, dict):
+            nm = str(entry.get("name") or "").strip()
+            if nm and nm.lower() not in seen:
+                names.append(nm)
+                seen.add(nm.lower())
+    return names
+
+
+def extract_terminal_deregistration_date(
+    main_sub: dict[str, Any],
+    overflow_jsons: list[dict[str, Any]] | None = None,
+) -> date | None:
+    """Identify terminal SEC deregistration / delisting date (Form 15* / 25* with no subsequent 10-Q/10-K)."""
+    blocks = [main_sub.get("filings", {}).get("recent", {})] + (overflow_jsons or [])
+    latest_periodic: date | None = None
+    dereg_dates: list[date] = []
+    for blk in blocks:
+        forms = blk.get("form", [])
+        fdates = blk.get("filingDate", [])
+        for i, form in enumerate(forms):
+            fd_s = str(fdates[i] if i < len(fdates) else "")[:10]
+            if len(fd_s) != 10:
+                continue
+            try:
+                fd = date.fromisoformat(fd_s)
+            except ValueError:
+                continue
+            if form in {"10-Q", "10-K", "10-Q/A", "10-K/A"}:
+                if latest_periodic is None or fd > latest_periodic:
+                    latest_periodic = fd
+            elif form in DEREGISTRATION_FORMS:
+                dereg_dates.append(fd)
+
+    if not dereg_dates:
+        return None
+    valid_terminal = [
+        d for d in dereg_dates if latest_periodic is None or d >= latest_periodic - timedelta(days=45)
+    ]
+    return min(valid_terminal) if valid_terminal else None
 
 
 def has_foreign_private_issuer_filings(
@@ -247,9 +359,27 @@ def deduplicate_corporate_family_rows(
         for prev_root, prev_rev, prev_acc_et, prev_cik in bucket:
             if prev_cik == cik:
                 continue
-            same_root = bool(root_key and prev_root and (root_key == prev_root or root_key.split()[0] == prev_root.split()[0]))
+            first_tok = root_key.split()[0] if root_key else ""
+            prev_first_tok = prev_root.split()[0] if prev_root else ""
+            allow_single_tok_family = (
+                bool(first_tok)
+                and first_tok == prev_first_tok
+                and first_tok not in GENERIC_FIRST_NAME_TOKENS
+                and len(first_tok) >= 5
+            )
+            same_root = bool(
+                root_key
+                and prev_root
+                and (root_key == prev_root or allow_single_tok_family)
+            )
             same_rev = (rev > 0 and prev_rev > 0 and abs(rev - prev_rev) / prev_rev <= 0.0001)
-            same_acc_ts = bool(acc_et and prev_acc_et and acc_et == prev_acc_et)
+            is_real_acc_ts = bool(
+                acc_et
+                and prev_acc_et
+                and "T23:59:59" not in acc_et
+                and "T23:59:59" not in prev_acc_et
+            )
+            same_acc_ts = bool(is_real_acc_ts and acc_et == prev_acc_et)
             if same_root and (same_rev or same_acc_ts):
                 is_dup = True
                 parent_cik = prev_cik
@@ -258,6 +388,7 @@ def deduplicate_corporate_family_rows(
         if is_dup:
             dup_copy = dict(row)
             dup_copy["duplicate_of_cik"] = parent_cik
+            dup_copy["corporate_family_duplicate_of_cik"] = parent_cik
             dropped.append(dup_copy)
         else:
             kept.append(row)
@@ -337,23 +468,41 @@ def build_firm_quarters_for_cik(
     companyfacts: dict[str, Any],
     cfg: ProtocolConfig,
     start_year: int = 2016,
+    overflow_jsons: list[dict[str, Any]] | None = None,
+    stage01_counters: dict[str, int] | None = None,
 ) -> tuple[list[FirmQuarterIndexRow], list[FilingIndexEntry], list[FilingIndexEntry]]:
     """Construct point-in-time firm-quarter panel rows and required 10-K / 8-K download manifests."""
+    def _bump(key: str, n: int = 1) -> None:
+        if stage01_counters is not None:
+            stage01_counters[key] = stage01_counters.get(key, 0) + n
+
     # Exclude foreign 20-F/6-K filers and non-calendar fiscal-year filers when configured
-    if cfg.universe.exclude_foreign_private_issuers and has_foreign_private_issuer_filings(main_sub):
+    if cfg.universe.exclude_foreign_private_issuers and has_foreign_private_issuer_filings(
+        main_sub, overflow_jsons=overflow_jsons
+    ):
+        _bump("registrant_foreign_private_issuer")
         return [], [], []
     if not cfg.universe.is_eligible_fiscal_year_end(main_sub.get("fiscalYearEnd")):
+        _bump("registrant_non_calendar_fiscal_year_end")
         return [], [], []
     sic_raw = main_sub.get("sic")
     sic_int = int(sic_raw) if (sic_raw and str(sic_raw).isdigit()) else None
     if not cfg.universe.is_eligible_sic(sic_int):
+        _bump("registrant_ineligible_sic")
         return [], [], []
     assert sic_int is not None
 
     sector = cfg.universe.classify_core_sector(sic_int) or f"sic_{sic_int // 100:02d}"
     tickers = main_sub.get("tickers") or []
     ticker = str(tickers[0]) if tickers else f"CIK{int(cik10)}"
-    entity_name = str(main_sub.get("name") or ticker)
+    state_inc = str(main_sub.get("stateOfIncorporation") or "").strip().upper()
+    is_us_inc = True if not state_inc else (state_inc in US_STATE_AND_TERRITORY_CODES)
+    all_hist_names = all_entity_names_for_cik(main_sub)
+    if not all_hist_names:
+        all_hist_names = [ticker]
+    all_hist_names_json = json.dumps(all_hist_names)
+    term_dereg_d = extract_terminal_deregistration_date(main_sub, overflow_jsons=overflow_jsons)
+    term_dereg_iso = term_dereg_d.isoformat() if term_dereg_d is not None else None
 
     q_revs: list[QuarterlyRevenueRecord] = extract_quarterly_revenues(
         companyfacts,
@@ -364,6 +513,7 @@ def build_firm_quarters_for_cik(
         fy_duration=cfg.xbrl.fy_duration_days,
     )
     if len(q_revs) < 5:
+        _bump("registrant_fewer_than_5_xbrl_quarters")
         return [], [], []
 
     # Pre-bucket filings by type
@@ -387,13 +537,17 @@ def build_firm_quarters_for_cik(
     for qrec in q_revs:
         if qrec.period_end.year < start_year:
             continue
-        if not cfg.universe.is_calendar_quarter_end(
-            qrec.period_end, tolerance_days=cfg.clock.strict_period_end_alignment_max_days
-        ):
-            continue
         split_name = cfg.splits.assign_split(qrec.period_end)
         nlp_split_name = cfg.splits.assign_nlp_split(qrec.period_end)
         if split_name == "out_of_window" and nlp_split_name == "outside_nlp_annotation":
+            continue
+        if getattr(qrec, "is_backfilled_comparative_only", False):
+            _bump("quarter_backfilled_comparative_only")
+            continue
+        if not cfg.universe.is_calendar_quarter_end(
+            qrec.period_end, tolerance_days=cfg.clock.strict_period_end_alignment_max_days
+        ):
+            _bump("quarter_non_calendar_period_end")
             continue
 
         # Strictly point-in-time trailing 4-quarter revenue check as of qrec.period_end:
@@ -404,10 +558,14 @@ def build_firm_quarters_for_cik(
             if prev.period_end < qrec.period_end and prev.first_filed_date <= qrec.period_end
         ]
         if len(prior_known_qs) < 4:
+            _bump("quarter_fewer_than_4_known_prior_quarters_at_t0")
             continue
         ttm_rev = sum(r.revenue_usd for r in prior_known_qs[-4:])
         if ttm_rev < cfg.universe.min_trailing_4q_revenue_usd:
+            _bump("quarter_below_min_trailing_4q_revenue_pit")
             continue
+
+        pit_entity_name = resolve_entity_name_at_date(main_sub, qrec.period_end) or ticker
 
         # Match the most recent Form 10-K filed strictly on or before qrec.period_end (pre-season cutoff t_0)
         pit_10ks = [
@@ -418,10 +576,11 @@ def build_firm_quarters_for_cik(
             acc10 = latest_10k["accessionNumber"]
             if acc10 not in needed_10ks:
                 fdate10 = date.fromisoformat(latest_10k["filingDate"])
+                ename10 = resolve_entity_name_at_date(main_sub, fdate10) or pit_entity_name
                 needed_10ks[acc10] = FilingIndexEntry(
                     cik=cik10,
                     ticker=ticker,
-                    entity_name=entity_name,
+                    entity_name=ename10,
                     sic=sic_int,
                     sector=sector,
                     form="10-K",
@@ -433,19 +592,34 @@ def build_firm_quarters_for_cik(
                     report_date=latest_10k["reportDate"] or None,
                     primary_document=latest_10k["primaryDocument"],
                     items="",
+                    all_historical_names_json=all_hist_names_json,
                 )
 
-        # Match post-quarter Item 2.02 8-K (and queue ALL post-quarter 2.02/7.01/8.01 8-Ks for content screening!)
-        main_8k, prelim_dt, _ = match_post_period_8k_and_periodic(item202_8ks, qrec.period_end)
-        cand_8ks = list_post_period_candidate_8ks(filings, qrec.period_end)
+        # Match post-quarter Item 2.02 8-K AND queue ALL post-quarter 2.02/7.01/8.01 8-Ks (capped near 10-Q/10-K filing)
+        periodic_cap_d = (
+            qrec.first_filed_date + timedelta(days=5)
+            if (qrec.first_filed_date - qrec.period_end).days <= 95
+            else None
+        )
+        main_8k, prelim_dt, _ = match_post_period_8k_and_periodic(
+            item202_8ks, qrec.period_end, upper_bound_date=periodic_cap_d
+        )
+        cand_8ks = list_post_period_candidate_8ks(
+            filings,
+            qrec.period_end,
+            max_lag_days=75,
+            upper_bound_date=periodic_cap_d,
+            include_reg_fd_and_other_items=True,
+        )
         for c8 in cand_8ks:
             c8_acc = c8["accessionNumber"]
-            if c8_acc not in needed_8ks and any("2.02" in str(it) for it in c8["items"]):
+            if c8_acc not in needed_8ks:
                 c8_fdt = date.fromisoformat(c8["filingDate"])
+                ename8 = resolve_entity_name_at_date(main_sub, c8_fdt) or pit_entity_name
                 needed_8ks[c8_acc] = FilingIndexEntry(
                     cik=cik10,
                     ticker=ticker,
-                    entity_name=entity_name,
+                    entity_name=ename8,
                     sic=sic_int,
                     sector=sector,
                     form=str(c8["form"]),
@@ -458,6 +632,8 @@ def build_firm_quarters_for_cik(
                     primary_document=c8["primaryDocument"],
                     items=",".join(str(x) for x in c8["items"]),
                     matched_period_end=qrec.period_end.isoformat(),
+                    reference_quarterly_revenue_usd=qrec.revenue_usd,
+                    all_historical_names_json=all_hist_names_json,
                 )
 
         eight_k_acc_et_str: str | None = None
@@ -468,13 +644,14 @@ def build_firm_quarters_for_cik(
                 main_8k["acceptanceDateTime"], fdate8
             ).isoformat()
             if acc8 not in needed_8ks:
+                ename8_m = resolve_entity_name_at_date(main_sub, fdate8) or pit_entity_name
                 needed_8ks[acc8] = FilingIndexEntry(
                     cik=cik10,
                     ticker=ticker,
-                    entity_name=entity_name,
+                    entity_name=ename8_m,
                     sic=sic_int,
                     sector=sector,
-                    form="8-K",
+                    form=str(main_8k.get("form") or "8-K"),
                     accession_number=acc8,
                     filing_date=main_8k["filingDate"],
                     acceptance_et=eight_k_acc_et_str,
@@ -482,33 +659,46 @@ def build_firm_quarters_for_cik(
                     primary_document=main_8k["primaryDocument"],
                     items=",".join(str(x) for x in main_8k["items"]),
                     matched_period_end=qrec.period_end.isoformat(),
+                    reference_quarterly_revenue_usd=qrec.revenue_usd,
+                    all_historical_names_json=all_hist_names_json,
                 )
 
-        # Also include prior-quarter (t-1) 8-K in manifest so M1 can extract prior management guidance!
-        prev_q_end = prior_known_qs[-1].period_end
+        # Include prior-quarter (q-1) 8-Ks and any mid-quarter interim guidance/withdrawal 8-Ks filed <= qrec.period_end
+        prev_q_rec = prior_known_qs[-1]
+        prev_q_end = prev_q_rec.period_end
         p8, _, _ = match_post_period_8k_and_periodic(
             item202_8ks, prev_q_end, upper_bound_date=qrec.period_end
         )
-        if p8 is not None:
-            p_acc = p8["accessionNumber"]
+        interim_pre_t0_8ks = list_post_period_candidate_8ks(
+            filings,
+            prev_q_end,
+            max_lag_days=100,
+            upper_bound_date=qrec.period_end,
+            include_reg_fd_and_other_items=True,
+        )
+        for p_fl in ([p8] if p8 is not None else []) + interim_pre_t0_8ks:
+            p_acc = p_fl["accessionNumber"]
             if p_acc not in needed_8ks:
-                pf_dt = date.fromisoformat(p8["filingDate"])
+                pf_dt = date.fromisoformat(p_fl["filingDate"])
+                ename_p = resolve_entity_name_at_date(main_sub, pf_dt) or pit_entity_name
                 needed_8ks[p_acc] = FilingIndexEntry(
                     cik=cik10,
                     ticker=ticker,
-                    entity_name=entity_name,
+                    entity_name=ename_p,
                     sic=sic_int,
                     sector=sector,
-                    form="8-K",
+                    form=str(p_fl.get("form") or "8-K"),
                     accession_number=p_acc,
-                    filing_date=p8["filingDate"],
+                    filing_date=p_fl["filingDate"],
                     acceptance_et=parse_edgar_acceptance_et(
-                        p8["acceptanceDateTime"], pf_dt
+                        p_fl["acceptanceDateTime"], pf_dt
                     ).isoformat(),
-                    report_date=p8["reportDate"] or None,
-                    primary_document=p8["primaryDocument"],
-                    items=",".join(str(x) for x in p8["items"]),
+                    report_date=p_fl["reportDate"] or None,
+                    primary_document=p_fl["primaryDocument"],
+                    items=",".join(str(x) for x in p_fl["items"]),
                     matched_period_end=prev_q_end.isoformat(),
+                    reference_quarterly_revenue_usd=prev_q_rec.revenue_usd,
+                    all_historical_names_json=all_hist_names_json,
                 )
 
         per_fl = periodic_by_accn.get(qrec.source_accn)
@@ -524,7 +714,7 @@ def build_firm_quarters_for_cik(
             FirmQuarterIndexRow(
                 cik=cik10,
                 ticker=ticker,
-                entity_name=entity_name,
+                entity_name=pit_entity_name,
                 sic=sic_int,
                 sector=sector,
                 period_start=qrec.period_start.isoformat(),
@@ -552,9 +742,16 @@ def build_firm_quarters_for_cik(
                 latest_10k_accession_pit=latest_10k["accessionNumber"] if latest_10k else None,
                 latest_10k_filing_date_pit=latest_10k["filingDate"] if latest_10k else None,
                 candidate_8k_accessions_json=json.dumps([c["accessionNumber"] for c in cand_8ks]),
+                interim_guidance_8k_accessions_json=json.dumps([c["accessionNumber"] for c in interim_pre_t0_8ks]),
                 xbrl_orig_prior_year_usd=getattr(qrec, "orig_filed_prior_year_usd", None),
+                xbrl_orig_vintage_yoy_pp=getattr(qrec, "orig_vintage_yoy_growth_pp", None),
                 xbrl_is_recast_denominator=bool(getattr(qrec, "is_recast_denominator", False)),
                 xbrl_recast_wedge_pp=getattr(qrec, "recast_wedge_pp", None),
+                xbrl_has_discontinued_ops=bool(getattr(qrec, "has_discontinued_ops_tag", False)),
+                state_of_incorporation=state_inc,
+                is_us_incorporated=is_us_inc,
+                terminal_deregistration_date=term_dereg_iso,
+                all_historical_names_json=all_hist_names_json,
             )
         )
 
@@ -605,15 +802,29 @@ def run_bulk_panel_build(
         print(f"[bulk] Scanning {len(primary_ciks):,} total SEC registrants in submissions.zip ...")
 
         eligible_firms = 0
+        stage01_counters: dict[str, int] = {
+            "registrants_total_in_submissions_zip": len(primary_ciks),
+            "registrants_without_xbrl_companyfacts": 0,
+            "registrant_ineligible_sic": 0,
+            "registrant_foreign_private_issuer": 0,
+            "registrant_non_calendar_fiscal_year_end": 0,
+            "registrant_fewer_than_5_xbrl_quarters": 0,
+            "quarter_backfilled_comparative_only": 0,
+            "quarter_non_calendar_period_end": 0,
+            "quarter_fewer_than_4_known_prior_quarters_at_t0": 0,
+            "quarter_below_min_trailing_4q_revenue_pit": 0,
+        }
         for cik10 in primary_ciks:
             cf_member = f"CIK{cik10}.json"
             if cf_member not in cf_names:
+                stage01_counters["registrants_without_xbrl_companyfacts"] += 1
                 continue
 
             main_sub = json.loads(z_sub.read(f"CIK{cik10}.json"))
             sic_raw = main_sub.get("sic")
             sic_int = int(sic_raw) if (sic_raw and str(sic_raw).isdigit()) else None
             if not cfg.universe.is_eligible_sic(sic_int):
+                stage01_counters["registrant_ineligible_sic"] += 1
                 continue
 
             overflow_files = main_sub.get("filings", {}).get("files", [])
@@ -624,7 +835,7 @@ def run_bulk_panel_build(
                     overflow_jsons.append(json.loads(z_sub.read(of_name)))
 
             merged_filings = merge_submission_filings(
-                main_sub, overflow_jsons, min_filing_year=max(2013, eff_start_year - 2)
+                main_sub, overflow_jsons, min_filing_year=max(2009, eff_start_year - 2)
             )
             cf_json = json.loads(z_cf.read(cf_member))
 
@@ -635,6 +846,8 @@ def run_bulk_panel_build(
                 companyfacts=cf_json,
                 cfg=cfg,
                 start_year=eff_start_year,
+                overflow_jsons=overflow_jsons,
+                stage01_counters=stage01_counters,
             )
             if not q_rows:
                 continue
@@ -648,8 +861,10 @@ def run_bulk_panel_build(
 
     corporate_family_duplicates_dropped = 0
     if cfg.universe.deduplicate_corporate_families and all_quarters:
-        all_quarters, dropped_dups = deduplicate_corporate_family_rows(all_quarters)
+        kept_quarters, dropped_dups = deduplicate_corporate_family_rows(all_quarters)
         corporate_family_duplicates_dropped = len(dropped_dups)
+        # Retain flagged duplicates in universe_quarters.parquet so Stage 02 enters CohortFlowLedger!
+        all_quarters = kept_quarters + dropped_dups
 
     df_q = pd.DataFrame(all_quarters)
     df_10k = pd.DataFrame(list(all_10ks.values()))
@@ -659,17 +874,24 @@ def run_bulk_panel_build(
     df_10k.to_parquet(out_10k_path, compression="zstd", index=False)
     df_8k.to_parquet(out_8k_path, compression="zstd", index=False)
 
+    active_df_q = (
+        df_q[df_q["corporate_family_duplicate_of_cik"].isna()]
+        if (not df_q.empty and "corporate_family_duplicate_of_cik" in df_q.columns)
+        else df_q
+    )
     summary = {
         "start_year": eff_start_year,
         "universe_mode": cfg.universe.mode,
-        "distinct_eligible_firms": int(df_q["cik"].nunique()) if not df_q.empty else 0,
-        "firm_quarters_total": len(df_q),
+        "distinct_eligible_firms": int(active_df_q["cik"].nunique()) if not active_df_q.empty else 0,
+        "firm_quarters_total": len(active_df_q),
+        "firm_quarters_including_flagged_duplicates": len(df_q),
         "corporate_family_duplicates_dropped": corporate_family_duplicates_dropped,
-        "firm_quarters_with_item202_8k": int(df_q["eight_k_accession"].notna().sum()) if not df_q.empty else 0,
+        "firm_quarters_with_item202_8k": int(active_df_q["eight_k_accession"].notna().sum()) if not active_df_q.empty else 0,
         "unique_10k_filings_to_fetch": len(df_10k),
         "unique_8k_filings_to_fetch": len(df_8k),
-        "sectors_breakdown": df_q["sector"].value_counts().to_dict() if not df_q.empty else {},
-        "splits_breakdown": df_q["split_name"].value_counts().to_dict() if not df_q.empty else {},
+        "stage01_universe_funnel": stage01_counters,
+        "sectors_breakdown": active_df_q["sector"].value_counts().to_dict() if not active_df_q.empty else {},
+        "splits_breakdown": active_df_q["split_name"].value_counts().to_dict() if not active_df_q.empty else {},
     }
     (drive / "bulk_panel_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print("[bulk] Saved panel manifests to Drive:", json.dumps(summary, indent=2))

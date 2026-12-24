@@ -123,6 +123,47 @@ def next_edgar_business_day(d: date, n_days: int = 1) -> date:
     return cur
 
 
+def count_edgar_business_days_between(start_d: date, end_d: date) -> int:
+    """Signed count of EDGAR business days strictly after `start_d` up to and including `end_d`."""
+    if end_d == start_d:
+        return 0
+    if end_d < start_d:
+        return -count_edgar_business_days_between(end_d, start_d)
+    cnt = 0
+    cur = start_d + timedelta(days=1)
+    while cur <= end_d:
+        if is_edgar_business_day(cur):
+            cnt += 1
+        cur += timedelta(days=1)
+    return cnt
+
+
+def compute_effective_edgar_dissemination_date(
+    acceptance_et: datetime | None,
+    filing_date: date | None,
+    dissemination_cutoff_hour: int = 17,
+    dissemination_cutoff_minute: int = 30,
+) -> date:
+    """Compute effective EDGAR dissemination business date (rolling post-17:30 ET or weekend/holiday acceptances)."""
+    candidates: list[date] = []
+    if acceptance_et is not None:
+        acc_et = acceptance_et.astimezone(NY_TZ)
+        acc_d = acc_et.date()
+        cutoff_t = time(dissemination_cutoff_hour, dissemination_cutoff_minute, 0)
+        if not is_edgar_business_day(acc_d):
+            eff_d = next_edgar_business_day(acc_d, n_days=0)
+        elif acc_et.timetz().replace(tzinfo=None) > cutoff_t:
+            eff_d = next_edgar_business_day(acc_d, n_days=1)
+        else:
+            eff_d = acc_d
+        candidates.append(eff_d)
+    if filing_date is not None:
+        candidates.append(next_edgar_business_day(filing_date, n_days=0))
+    if not candidates:
+        raise ValueError("Cannot compute EDGAR dissemination date: both acceptance_et and filing_date are None.")
+    return max(candidates)
+
+
 def parse_edgar_acceptance_et(acceptance_str: str | None, fallback_filing_date: date | None = None) -> datetime:
     """Parse SEC acceptanceDateTime (ISO UTC or 14-digit EDGAR timestamp) into US/Eastern."""
     if acceptance_str:
@@ -207,20 +248,15 @@ def compute_peer_dissemination_date_et(
     EDGAR dissemination business date (rolling post-17:30 ET acceptances to next business day).
     """
     candidates: list[date] = []
-    if ev.eight_k_acceptance_et is not None:
-        acc_et = ev.eight_k_acceptance_et.astimezone(NY_TZ)
-        acc_d = acc_et.date()
-        cutoff_t = time(dissemination_cutoff_hour, dissemination_cutoff_minute, 0)
-        if not is_edgar_business_day(acc_d):
-            eff_d = next_edgar_business_day(acc_d, n_days=0)
-        elif acc_et.timetz().replace(tzinfo=None) > cutoff_t:
-            eff_d = next_edgar_business_day(acc_d, n_days=1)
-        else:
-            eff_d = acc_d
-        candidates.append(eff_d)
-
-    if ev.eight_k_filing_date is not None:
-        candidates.append(next_edgar_business_day(ev.eight_k_filing_date, n_days=0))
+    if ev.eight_k_acceptance_et is not None or ev.eight_k_filing_date is not None:
+        candidates.append(
+            compute_effective_edgar_dissemination_date(
+                ev.eight_k_acceptance_et,
+                ev.eight_k_filing_date,
+                dissemination_cutoff_hour=dissemination_cutoff_hour,
+                dissemination_cutoff_minute=dissemination_cutoff_minute,
+            )
+        )
 
     ref_d = ev.eight_k_filing_date or (ev.eight_k_acceptance_et.date() if ev.eight_k_acceptance_et else None)
     for rel_d in (ev.item202_issue_date, ev.ex99_dateline_date):
@@ -288,7 +324,7 @@ def resolve_target_earliest_reveal(ev: EarningsReleaseTimestamps) -> TargetRevea
     if not candidates:
         raise ValueError(f"Target {ev.ticker} ({ev.cik}) period {ev.period_end} has no valid reveal timestamps.")
 
-    # Check if parsed wire/dateline date diverges abnormally (> 6 calendar days) from 8-K filing
+    # Check if parsed wire/dateline date diverges abnormally (> 5 EDGAR business days) from 8-K filing
     ref_8k_date = (
         ev.eight_k_acceptance_et.date() if ev.eight_k_acceptance_et is not None else ev.eight_k_filing_date
     )
@@ -299,10 +335,11 @@ def resolve_target_earliest_reveal(ev: EarningsReleaseTimestamps) -> TargetRevea
     if ref_8k_date is not None and wire_dates:
         earliest_wire = min(wire_dates)
         wire_lag_days = (ref_8k_date - earliest_wire).days
-        if wire_lag_days > 6 or wire_lag_days < -1:
+        wire_lag_bdays = count_edgar_business_days_between(earliest_wire, ref_8k_date)
+        if wire_lag_bdays > 5 or wire_lag_days < -1:
             conflict = True
             notes.append(
-                f"Abnormal wire-to-8K lag ({wire_lag_days}d): wire={earliest_wire}, 8K={ref_8k_date}"
+                f"Abnormal wire-to-8K lag ({wire_lag_days}d / {wire_lag_bdays}bd): wire={earliest_wire}, 8K={ref_8k_date}"
             )
 
     candidates.sort(key=lambda x: x[0])

@@ -81,12 +81,22 @@ def invalidate_retroactive_target_leak(
 
 def summarize_cohort_flow_table(
     rows: list[CandidateAttritionRow | dict[str, Any]],
+    stage01_pre_panel_drops: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Compile Table 1 cohort waterfall counts and verify conservation of candidates."""
     dicts = [r.to_dict() if isinstance(r, CandidateAttritionRow) else dict(r) for r in rows]
-    total_initial = len(dicts)
+    pre_panel_total = 0
     stage_counts: Counter[str] = Counter()
     reason_counts: Counter[str] = Counter()
+    if stage01_pre_panel_drops:
+        for reason_key, cnt_raw in stage01_pre_panel_drops.items():
+            cnt = int(cnt_raw or 0)
+            if cnt > 0:
+                pre_panel_total += cnt
+                stage_counts["01_universe_and_calendar_screen"] += cnt
+                reason_counts[f"01_universe_and_calendar_screen:{reason_key}"] += cnt
+
+    total_initial = pre_panel_total + len(dicts)
     eligible_by_split: Counter[str] = Counter()
     eligible_by_sic2: Counter[str] = Counter()
     distinct_targets_eligible: set[str] = set()

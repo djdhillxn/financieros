@@ -755,6 +755,14 @@ def neuter_release_text(
         for alias in sorted(set(a for a in entity_aliases if len(a) >= 2), key=len, reverse=True):
             if alias.isupper() and alias in AMBIGUOUS_UPPERCASE_TICKERS:
                 continue
+            alias_pats, _ = extract_self_aliases_and_patterns(
+                entity_name=alias,
+                ticker="",
+                header_sample="",
+                include_ambiguous_self_root=False,
+            )
+            for pat in alias_pats:
+                out = pat.sub("[FIRM]", out)
             out = re.sub(_apostrophe_regex_for_alias(alias), "[FIRM]", out, flags=re.IGNORECASE)
 
     # Collapse adjacent "[FIRM] [FIRM]" or "[FIRM], [FIRM]" artifacts from "Company ([FIRM])"

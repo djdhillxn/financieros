@@ -27,9 +27,13 @@ from earnings_readthrough.entity_neuterer import build_universe_gazetteer
 from earnings_readthrough.ex99_parser import (
     ParsedReleaseBundle,
     parse_complete_8k_release,
+    parse_html_document,
     rank_candidate_earnings_exhibits,
 )
-from earnings_readthrough.ingest.item1_parser import extract_10k_item1_from_html
+from earnings_readthrough.ingest.item1_parser import (
+    extract_10k_cover_page_sic_from_text,
+    extract_10k_item1_from_text,
+)
 
 
 class AsyncRateLimiter:
@@ -181,10 +185,23 @@ async def fetch_10k_item1_corpus_async(
                 pdoc = str(row["primary_document"])
                 url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{accn_nodash}/{pdoc}"
                 raw_html, status = await _fetch_url_text(session, url, limiter)
-                item1_txt = extract_10k_item1_from_html(raw_html) if raw_html else None
+                item1_txt: str | None = None
+                cover_sic: int | None = None
+                if raw_html:
+                    clean_10k_txt, _ = parse_html_document(raw_html)
+                    item1_txt = extract_10k_item1_from_text(clean_10k_txt)
+                    cover_sic = extract_10k_cover_page_sic_from_text(clean_10k_txt)
+                hdr_sic = int(row.get("sic") or 0)
                 return {
                     "cik": str(row["cik"]),
                     "ticker": str(row["ticker"]),
+                    "entity_name": str(row.get("entity_name") or ""),
+                    "all_historical_names_json": str(row.get("all_historical_names_json") or "[]"),
+                    "header_sic": hdr_sic,
+                    "cover_page_sic": cover_sic,
+                    "sic_2digit_drift": bool(
+                        cover_sic is not None and hdr_sic > 0 and (cover_sic // 100) != (hdr_sic // 100)
+                    ),
                     "sector": str(row["sector"]),
                     "accession_number": accn,
                     "filing_date": str(row["filing_date"]),
@@ -225,9 +242,25 @@ async def fetch_8k_releases_async(
 
     df_m = pd.read_parquet(manifest_8k_parquet)
     all_records = df_m.to_dict("records")
-    peer_gazetteer = build_universe_gazetteer(
-        (str(r.get("entity_name") or ""), str(r.get("ticker") or "")) for r in all_records
-    )
+
+    def _iter_gazetteer_pairs(records: list[dict[str, Any]]) -> list[tuple[str, str]]:
+        pairs: list[tuple[str, str]] = []
+        for r in records:
+            tkr = str(r.get("ticker") or "")
+            ename = str(r.get("entity_name") or "")
+            if ename or tkr:
+                pairs.append((ename, tkr))
+            raw_hist = r.get("all_historical_names_json")
+            if raw_hist and isinstance(raw_hist, str):
+                try:
+                    for h_nm in json.loads(raw_hist):
+                        if h_nm and str(h_nm) != ename:
+                            pairs.append((str(h_nm), ""))
+                except json.JSONDecodeError:
+                    pass
+        return pairs
+
+    peer_gazetteer = build_universe_gazetteer(_iter_gazetteer_pairs(all_records))
 
     done_accns, shard_idx = _load_completed_accessions(shard_dir)
     pending = [row for row in all_records if str(row["accession_number"]) not in done_accns]
@@ -254,6 +287,19 @@ async def fetch_8k_releases_async(
                 pdoc = str(row["primary_document"] or "")
                 fdate = date.fromisoformat(str(row["filing_date"]))
                 anchor_pe = _resolve_8k_period_end_anchor(row, fdate)
+                raw_ref_rev = row.get("reference_quarterly_revenue_usd")
+                ref_q_rev = (
+                    float(raw_ref_rev)
+                    if raw_ref_rev is not None and not (isinstance(raw_ref_rev, float) and math.isnan(raw_ref_rev))
+                    else None
+                )
+                hist_aliases: tuple[str, ...] = ()
+                raw_hist = row.get("all_historical_names_json")
+                if raw_hist and isinstance(raw_hist, str):
+                    try:
+                        hist_aliases = tuple(str(x) for x in json.loads(raw_hist) if x)
+                    except json.JSONDecodeError:
+                        hist_aliases = ()
 
                 base_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{accn_nodash}"
                 raw_8k: str | None = None
@@ -292,7 +338,9 @@ async def fetch_8k_releases_async(
                         raw_8k_html=raw_8k,
                         entity_name=str(row.get("entity_name") or ""),
                         ticker=str(row.get("ticker") or ""),
+                        entity_aliases=hist_aliases,
                         peer_gazetteer=peer_gazetteer,
+                        reference_quarterly_revenue_usd=ref_q_rev,
                     )
                     if cand_parsed.release_kind == "full_results_release":
                         ex99_fname = cand_fname
@@ -312,7 +360,9 @@ async def fetch_8k_releases_async(
                             raw_8k_html=raw_8k,
                             entity_name=str(row.get("entity_name") or ""),
                             ticker=str(row.get("ticker") or ""),
+                            entity_aliases=hist_aliases,
                             peer_gazetteer=peer_gazetteer,
+                            reference_quarterly_revenue_usd=ref_q_rev,
                         )
                         if parsed.release_kind == "full_results_release":
                             ex99_fname = pdoc or None
@@ -326,8 +376,13 @@ async def fetch_8k_releases_async(
                     "ticker": str(row["ticker"]),
                     "entity_name": str(row["entity_name"]),
                     "sector": str(row["sector"]),
+                    "form": str(row.get("form") or "8-K"),
+                    "items": str(row.get("items") or ""),
                     "accession_number": accn,
                     "matched_period_end": anchor_pe.isoformat(),
+                    "reported_period_end_hint": (
+                        parsed.reported_period_end_hint.isoformat() if parsed.reported_period_end_hint else None
+                    ),
                     "filing_date": str(row["filing_date"]),
                     "acceptance_et": str(row["acceptance_et"]),
                     "report_date": row.get("report_date"),
@@ -344,6 +399,7 @@ async def fetch_8k_releases_async(
                     "ex99_has_explicit_3m_header": trev.has_explicit_3m_header if trev else False,
                     "ex99_quarantine_reason": trev.quarantine_reason if trev else None,
                     "organic_or_cc_growth_pp": parsed.organic_or_cc_growth_pp,
+                    "guidance_withdrawn": parsed.guidance_withdrawn,
                     "guidance_basis": g_ext.basis if g_ext else None,
                     "guidance_low": g_ext.low if g_ext else None,
                     "guidance_high": g_ext.high if g_ext else None,

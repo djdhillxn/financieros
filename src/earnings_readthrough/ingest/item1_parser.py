@@ -21,6 +21,28 @@ ITEM1_END_RE = re.compile(
     re.IGNORECASE,
 )
 
+COVER_PAGE_SIC_RE = re.compile(
+    r"Standard\s+Industrial\s+Classification[^\d\n]{0,120}?\[?\s*(\d{4})\s*\]?",
+    re.IGNORECASE,
+)
+
+
+def extract_10k_cover_page_sic_from_text(clean_text: str) -> int | None:
+    """Extract the 4-digit Standard Industrial Classification (SIC) code from a Form 10-K cover page."""
+    head = clean_text[:20000]
+    m = COVER_PAGE_SIC_RE.search(head)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def extract_10k_cover_page_sic(raw_html: str) -> int | None:
+    """Extract 4-digit historical SIC code directly from raw Form 10-K cover-page HTML."""
+    if not raw_html:
+        return None
+    clean_head, _ = parse_html_document(raw_html[:80000])
+    return extract_10k_cover_page_sic_from_text(clean_head)
+
 
 def extract_10k_item1_from_text(clean_text: str, min_chars: int = 1200, max_chars: int = 85000) -> str | None:
     """Extract the body Item 1 (Business) text from already-cleaned 10-K plain text."""

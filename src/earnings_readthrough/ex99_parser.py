@@ -371,14 +371,117 @@ def extract_ex99_dateline_date(ex99_text: str, period_end: date | None = None) -
             if d is not None and (period_end is None or d > period_end):
                 return d
 
-    for m in DATE_MDY_RE.finditer(head[:1800]):
-        prefix = head[max(0, m.start() - 35) : m.start()].lower()
-        if any(w in prefix for w in ("ended", "ending", "as of", "through", "prior")):
+    for m in DATE_MDY_RE.finditer(head[:550]):
+        prefix = head[max(0, m.start() - 45) : m.start()].lower()
+        suffix = head[m.end() : min(len(head), m.end() + 55)].lower()
+        if any(
+            w in prefix
+            for w in (
+                "ended",
+                "ending",
+                "as of",
+                "through",
+                "prior",
+                "payable",
+                "record",
+                "acquired",
+                "acquisition",
+                "completed",
+                "closed",
+                "effective",
+                "host",
+                "hold",
+                "call on",
+                "webcast on",
+                "maturity",
+                "due",
+                "scheduled for",
+            )
+        ):
+            continue
+        if any(w in suffix for w in ("dividend", "conference call", "webcast", "maturity", "notes due")):
             continue
         d = parse_english_date(m.group(1), m.group(2), m.group(3))
         if d is not None and (period_end is None or (d - period_end).days > 4):
             return d
     return None
+
+
+_SPLIT_OPEN_PAREN_NUM_RE = re.compile(r"^\$?\s*\(\s*(\d[\d,]*(?:\.\d+)?)$")
+_SPLIT_CLOSE_PAREN_RE = re.compile(r"^\)(?:\s*\([a-z0-9]+\))?\s*(%)?$", re.IGNORECASE)
+_CHANGE_COL_HEADER_RE = re.compile(
+    r"^(?:%\s*(?:change|chg|var|variance|inc|dec)|"
+    r"(?:change|chg|variance)\s*\(?%\)?|"
+    r"\$\s*(?:change|chg|variance)|"
+    r"(?:change|chg)\s*\(\$\)|"
+    r"fav\s*/\s*\(?unfav\)?|"
+    r"b\s*/\s*\(w\)|"
+    r"bps|pts|%|\+\s*/\s*-)$",
+    re.IGNORECASE,
+)
+_SHORTHAND_QY_TOKEN_RE = re.compile(
+    r"\b(?:([1-4])\s*Q|Q\s*([1-4]))\s*['’]?(20[012]\d|[12]\d)\b",
+    re.IGNORECASE,
+)
+_WORDED_QY_TOKEN_RE = re.compile(
+    r"\b(first|second|third|fourth)\s+(?:fiscal\s+)?quarter(?:\s+of|\s+ended)?\s+['’]?(20[012]\d|[12]\d)\b",
+    re.IGNORECASE,
+)
+_YTD_ONLY_CELL_RE = re.compile(
+    r"\b(?:six\s+months|nine\s+months|twelve\s+months|year\s+ended|years\s+ended|"
+    r"full[- ]year|[12]h\s*['’]?\d{2,4}|[69]m\s*['’]?\d{2,4}|fy\s*['’]?\d{2,4})\b",
+    re.IGNORECASE,
+)
+_NON_USD_TABLE_UNIT_RE = re.compile(
+    r"(?:\bin\s+(?:millions|thousands|billions)\s+of\s+"
+    r"(?:canadian\s+dollars|euros|pounds|sterling|yen|renminbi|yuan|swiss\s+francs)\b|"
+    r"\bcanadian\s+dollars\b|"
+    r"\breporting\s+currency\s*:\s*(?:cad|eur|gbp|jpy|chf|cny)\b|"
+    r"\(\s*in\s+(?:cad|eur|gbp|jpy|chf|rmb|cny)\b|"
+    r"\bc\$\s*in\s+(?:millions|thousands|billions)\b|"
+    r"€\s*in\s+(?:millions|thousands|billions)\b|"
+    r"£\s*in\s+(?:millions|thousands|billions)\b)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_2_or_4_digit_year(yr_s: str) -> int:
+    v = int(yr_s)
+    return (2000 + v) if v < 100 else v
+
+
+def _extract_cell_period_tokens(cell: str, allow_ytd_cells: bool = True) -> list[tuple[int | None, int]]:
+    """Parse `(quarter_1_to_4_or_None, four_digit_year)` tokens from a table header cell."""
+    s = cell.strip()
+    if not s:
+        return []
+    if not allow_ytd_cells and _YTD_ONLY_CELL_RE.search(s):
+        return []
+
+    tokens: list[tuple[int | None, int]] = []
+    for m in _SHORTHAND_QY_TOKEN_RE.finditer(s):
+        q_num = int(m.group(1) or m.group(2))
+        tokens.append((q_num, _normalize_2_or_4_digit_year(m.group(3))))
+    if tokens:
+        return tokens
+
+    q_word_map = {"first": 1, "second": 2, "third": 3, "fourth": 4}
+    for m in _WORDED_QY_TOKEN_RE.finditer(s):
+        q_num = q_word_map[m.group(1).lower()]
+        tokens.append((q_num, _normalize_2_or_4_digit_year(m.group(2))))
+    if tokens:
+        return tokens
+
+    for m in DATE_MDY_RE.finditer(s):
+        d = parse_english_date(m.group(1), m.group(2), m.group(3))
+        if d is not None:
+            tokens.append(((d.month - 1) // 3 + 1, d.year))
+    if tokens:
+        return tokens
+
+    for yr_m in re.finditer(r"\b(20[012]\d)\b", s):
+        tokens.append((None, int(yr_m.group(1))))
+    return tokens
 
 
 def _parse_numeric_cell(cell: str) -> float | None:
@@ -399,22 +502,69 @@ def _parse_numeric_cell(cell: str) -> float | None:
     return -val if neg else val
 
 
-def _collapse_row_numbers(row: list[str]) -> list[tuple[int, float]]:
-    """Extract (col_index, numeric_value) pairs from a table row, skipping standalone $ and split-cell % columns."""
-    nums: list[tuple[int, float]] = []
+def _collapse_row_numbers_with_raw(
+    row: list[str],
+    excluded_cols: set[int] | None = None,
+) -> list[tuple[int, float, str]]:
+    """Extract `(col_index, numeric_value, raw_cell)` triples, stitching Workiva split-parenthesis negatives."""
+    nums: list[tuple[int, float, str]] = []
     n = len(row)
-    for idx, cell in enumerate(row):
-        val = _parse_numeric_cell(cell)
-        if val is not None:
+    idx = 0
+    while idx < n:
+        if excluded_cols and idx in excluded_cols:
+            idx += 1
+            continue
+        cell = row[idx]
+        s = cell.strip()
+        m_open = _SPLIT_OPEN_PAREN_NUM_RE.match(s)
+        if m_open:
+            close_idx: int | None = None
+            close_pct = False
+            for j in range(idx + 1, min(idx + 3, n)):
+                sj = row[j].strip()
+                if not sj:
+                    continue
+                m_close = _SPLIT_CLOSE_PAREN_RE.match(sj)
+                if m_close:
+                    close_idx = j
+                    close_pct = bool(m_close.group(1))
+                break
+            if close_idx is not None:
+                if close_pct:
+                    idx = close_idx + 1
+                    continue
+                next_after_close = ""
+                for k in range(close_idx + 1, min(close_idx + 3, n)):
+                    if row[k].strip():
+                        next_after_close = row[k].strip()
+                        break
+                if next_after_close in {"%", "pts", "bps"}:
+                    idx = close_idx + 1
+                    continue
+                val = -float(m_open.group(1).replace(",", ""))
+                nums.append((idx, val, f"({m_open.group(1)})"))
+                idx = close_idx + 1
+                continue
+
+        val_single = _parse_numeric_cell(cell)
+        if val_single is not None:
             next_non_empty = ""
             for j in range(idx + 1, min(idx + 3, n)):
                 if row[j].strip():
                     next_non_empty = row[j].strip()
                     break
-            if next_non_empty in {"%", "pts", "bps"}:
-                continue
-            nums.append((idx, val))
+            if next_non_empty not in {"%", "pts", "bps"}:
+                nums.append((idx, val_single, s))
+        idx += 1
     return nums
+
+
+def _collapse_row_numbers(
+    row: list[str],
+    excluded_cols: set[int] | None = None,
+) -> list[tuple[int, float]]:
+    """Extract (col_index, numeric_value) pairs from a table row, skipping standalone $, % and change columns."""
+    return [(idx, val) for idx, val, _ in _collapse_row_numbers_with_raw(row, excluded_cols=excluded_cols)]
 
 
 REVENUE_ROW_LABELS = (
@@ -454,6 +604,7 @@ def extract_table_3m_revenue(
     tables: list[list[list[str]]],
     period_end: date,
     full_text: str = "",
+    table_captions: list[str] | None = None,
 ) -> TableRevenueExtraction | None:
     """Locate the Condensed Consolidated Statements of Operations table and parse 3M GAAP revenue.
 
@@ -467,17 +618,37 @@ def extract_table_3m_revenue(
 
     doc_lower = full_text.lower()
     doc_has_unit = any(
-        u in doc_lower for u in ("in thousands", "($000", "$ in thousands", "in millions", "millions of dollars", "in billions")
+        u in doc_lower
+        for u in (
+            "in thousands",
+            "($000",
+            "$ in thousands",
+            "in millions",
+            "millions of dollars",
+            "in billions",
+            "billions of dollars",
+        )
     )
-    doc_default_mult = 1_000.0 if ("(in thousands" in doc_lower and "(in millions" not in doc_lower) else 1_000_000.0
+    if "(in billions" in doc_lower and "(in millions" not in doc_lower:
+        doc_default_mult = 1_000_000_000.0
+    elif "(in thousands" in doc_lower and "(in millions" not in doc_lower:
+        doc_default_mult = 1_000.0
+    else:
+        doc_default_mult = 1_000_000.0
 
     scored_candidates: list[tuple[int, TableRevenueExtraction]] = []
 
-    for tbl in tables:
+    for tbl_idx, tbl in enumerate(tables):
         if len(tbl) < 4:
             continue
         header_rows = tbl[: min(8, len(tbl))]
         header_blob = " ".join(" ".join(r) for r in header_rows).lower()
+        cap_lower = (
+            table_captions[tbl_idx].lower()[-320:]
+            if (table_captions is not None and tbl_idx < len(table_captions) and table_captions[tbl_idx])
+            else ""
+        )
+        unit_ctx = f"{header_blob} {cap_lower}".strip()
 
         if "balance sheet" in header_blob and "operations" not in header_blob and "income" not in header_blob:
             continue
@@ -490,15 +661,32 @@ def extract_table_3m_revenue(
 
         mult = doc_default_mult
         has_tbl_unit = False
-        if "in thousands" in header_blob or "($000" in header_blob or "$ in thousands" in header_blob:
+        if any(u in unit_ctx for u in ("in thousands", "($000", "$ in thousands", "thousands of dollars")):
             mult = 1_000.0
             has_tbl_unit = True
-        elif "in billions" in header_blob:
+        elif any(u in unit_ctx for u in ("in billions", "$ in billions", "billions of dollars", "($ billions")):
             mult = 1_000_000_000.0
             has_tbl_unit = True
-        elif "in millions" in header_blob or "millions of dollars" in header_blob:
+        elif any(u in unit_ctx for u in ("in millions", "$ in millions", "millions of dollars", "($ millions", "($mm)")):
             mult = 1_000_000.0
             has_tbl_unit = True
+        elif "(in dollars" in unit_ctx or "amounts in dollars" in unit_ctx:
+            mult = 1.0
+            has_tbl_unit = True
+
+        is_non_usd_currency = bool(
+            _NON_USD_TABLE_UNIT_RE.search(unit_ctx)
+            and "u.s. dollar" not in unit_ctx
+            and "us dollar" not in unit_ctx
+            and "in usd" not in unit_ctx
+        )
+
+        excluded_cols: set[int] = set()
+        for hr in header_rows[:5]:
+            for col_i, hc in enumerate(hr):
+                hc_s = " ".join(hc.strip().split())
+                if hc_s and len(hc_s) <= 28 and _CHANGE_COL_HEADER_RE.match(hc_s):
+                    excluded_cols.add(col_i)
 
         full_blob = " ".join(" ".join(r) for r in tbl[:25]).lower()
         is_income_stmt = sum(
@@ -523,13 +711,7 @@ def extract_table_3m_revenue(
             or "12 weeks" in header_blob
             or has_shorthand_q
         )
-        has_only_ytd_or_fy = (not has_three_months) and bool(
-            re.search(
-                r"\b(?:six\s+months|nine\s+months|twelve\s+months|year\s+ended|years\s+ended|"
-                r"full[- ]year|[12]h\s*['’]?\d{2,4}|[69]m\s*['’]?\d{2,4}|fy\s*['’]?\d{2,4})\b",
-                header_blob,
-            )
-        )
+        has_only_ytd_or_fy = (not has_three_months) and bool(_YTD_ONLY_CELL_RE.search(header_blob))
         if has_only_ytd_or_fy:
             continue
         col_hdr_blob = " ".join(
@@ -550,19 +732,35 @@ def extract_table_3m_revenue(
             three_m_pos >= 0 and ytd_pos_candidates and min(ytd_pos_candidates) < three_m_pos
         )
 
-        # Collect all 4-digit years in header rows; fall back to {Y-1, Y-2} when a Feb/Mar Q4 filing
-        # had an approximate period_end in year Y and `Y` never appears in the table header.
+        # Collect all 4-digit and 2-digit shorthand years across header rows; fall back to {Y-1, Y-2}
+        # when a Feb/Mar Q4 filing had an approximate period_end in year Y and Y never appears in the header.
         all_hdr_years: list[str] = []
-        for hr in header_rows:
+        col_period_tokens: list[tuple[int | None, int]] = []
+        for hr in header_rows[:5]:
+            # Stop scanning header rows once we hit the revenue data row itself
+            first_non_empty = next((c.strip().lower() for c in hr if c.strip()), "")
+            if any(first_non_empty.startswith(lbl) for lbl in ("total operating revenue", "total revenue", "net sales", "revenues")):
+                break
+            row_all_toks: list[tuple[int | None, int]] = []
+            row_3m_toks: list[tuple[int | None, int]] = []
             for c in hr:
-                all_hdr_years.extend(re.findall(r"\b(20[12]\d)\b", c))
+                t_all = _extract_cell_period_tokens(c, allow_ytd_cells=True)
+                t_3m = _extract_cell_period_tokens(c, allow_ytd_cells=False)
+                row_all_toks.extend(t_all)
+                row_3m_toks.extend(t_3m)
+                for _, yr_i in t_all:
+                    all_hdr_years.append(str(yr_i))
+            chosen_row_toks = row_3m_toks if len(row_3m_toks) >= 2 else row_all_toks
+            if len(chosen_row_toks) >= 2 and not col_period_tokens:
+                col_period_tokens = chosen_row_toks
 
         if base_cur_yr not in all_hdr_years and fallback_cur_yr in all_hdr_years and fallback_prev_yr in all_hdr_years:
             cur_yr, prev_yr = fallback_cur_yr, fallback_prev_yr
         else:
             cur_yr, prev_yr = base_cur_yr, base_prev_yr
 
-        year_tokens = [ym for ym in all_hdr_years if ym in {cur_yr, prev_yr}]
+        source_years = [str(y) for _, y in col_period_tokens] if col_period_tokens else all_hdr_years
+        year_tokens = [ym for ym in source_years if ym in {cur_yr, prev_yr}]
         ascending_years = (
             len(year_tokens) >= 2 and year_tokens[0] == prev_yr and year_tokens[1] == cur_yr
         )
@@ -587,7 +785,25 @@ def extract_table_3m_revenue(
             if label_rank < 0:
                 continue
 
-            raw_nums = [v for _, v in _collapse_row_numbers(r) if v > 10]
+            row_triples = _collapse_row_numbers_with_raw(r, excluded_cols=excluded_cols)
+            row_has_decimals = any("." in raw_s for _, _, raw_s in row_triples)
+            min_cell_val = 0.05 if mult >= 1e9 else 10.0
+            raw_nums: list[float] = []
+            for c_idx, v, raw_s in row_triples:
+                if v <= min_cell_val:
+                    continue
+                # Guard "in billions" rows against bare integer footnote markers ("1", "2") before "$4.25"
+                if (
+                    mult >= 1e9
+                    and row_has_decimals
+                    and 1.0 <= v <= 9.0
+                    and "." not in raw_s
+                    and "$" not in raw_s
+                    and (c_idx == 0 or r[c_idx - 1].strip() != "$")
+                ):
+                    continue
+                raw_nums.append(v)
+
             if not raw_nums:
                 continue
             if raw_nums[0] >= 5_000:
@@ -598,6 +814,9 @@ def extract_table_3m_revenue(
             if len(nums) >= 3 and len(year_tokens) >= 3 and year_tokens[:3] == [cur_yr, cur_yr, prev_yr]:
                 cur_val_raw = nums[0]
                 prior_val_raw = nums[2]
+            elif len(nums) == 3 and len(year_tokens) == 3 and year_tokens[:3] == [prev_yr, cur_yr, cur_yr]:
+                cur_val_raw = nums[2]
+                prior_val_raw = nums[0]
             elif three_m_is_second_pair and len(nums) >= 4:
                 pair = nums[2:4]
                 cur_val_raw, prior_val_raw = pair[0], pair[1]
@@ -610,8 +829,19 @@ def extract_table_3m_revenue(
                 if ascending_years and prior_val_raw is not None:
                     cur_val_raw, prior_val_raw = prior_val_raw, cur_val_raw
 
-            eff_mult = 1.0 if cur_val_raw > 50_000_000 else mult
-            has_unit_resolved = bool(has_tbl_unit or doc_has_unit or cur_val_raw > 50_000_000)
+            if has_tbl_unit:
+                eff_mult = mult
+                has_unit_resolved = True
+            elif cur_val_raw >= 10_000_000:
+                eff_mult = 1.0
+                has_unit_resolved = True
+            elif doc_has_unit:
+                eff_mult = doc_default_mult
+                has_unit_resolved = True
+            else:
+                eff_mult = mult
+                has_unit_resolved = False
+
             cur_usd = cur_val_raw * eff_mult
             raw_prior_nonpos = (prior_val_raw is not None and prior_val_raw <= 0)
             prior_usd = (prior_val_raw * eff_mult) if (prior_val_raw is not None and prior_val_raw > 0) else None
@@ -619,7 +849,11 @@ def extract_table_3m_revenue(
                 prior_usd = None
 
             q_reason: str | None = None
-            if raw_prior_nonpos:
+            if is_non_usd_currency:
+                q_reason = "non_usd_currency_table"
+            elif not has_unit_resolved:
+                q_reason = "ambiguous_table_units"
+            elif raw_prior_nonpos:
                 q_reason = "nonpositive_prior_year_base"
 
             yoy_pp = (
@@ -627,7 +861,12 @@ def extract_table_3m_revenue(
                 if (prior_usd is not None and prior_usd > 0)
                 else None
             )
-            table_score = label_rank + (40 if has_three_months else 0) + 10 * is_income_stmt
+            table_score = (
+                label_rank
+                + (40 if has_three_months else 0)
+                + 10 * is_income_stmt
+                + (15 if q_reason is None else -50)
+            )
             cand = TableRevenueExtraction(
                 current_3m_revenue_usd=cur_usd,
                 prior_year_3m_revenue_usd=prior_usd,
@@ -1003,6 +1242,115 @@ def extract_forward_revenue_guidance(
     return None
 
 
+_GUIDANCE_WITHDRAWAL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:withdraw(?:s|ing|n)|suspend(?:s|ing|ed)|retract(?:s|ing|ed)|discontinu(?:es|ing|ed))\b"
+        r"[^\n\.]{0,95}?\b(?:financial\s+|full[- ]year\s+|quarterly\s+|revenue\s+|sales\s+|earnings\s+|\d{4}\s+)?(?:guidance|outlook)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:financial\s+|full[- ]year\s+|quarterly\s+|revenue\s+|sales\s+|\d{4}\s+)?(?:guidance|outlook)\b"
+        r"[^\n\.]{0,65}?\b(?:has\s+been|is\s+being|was|remains)\s+(?:withdrawn|suspended)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:not\s+providing|unable\s+to\s+provide|will\s+not\s+provide|declining\s+to\s+provide|pausing)\s+"
+        r"(?:first|second|third|fourth|next|quarterly|full[- ]year|financial|forward|\d{4})?[-\s]*"
+        r"(?:quarter\s+)?(?:financial\s+|revenue\s+|sales\s+)?(?:guidance|outlook)\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def extract_guidance_withdrawal_flag(text: str) -> bool:
+    """Detect explicit management withdrawal or suspension of financial/revenue guidance (e.g., 2020 COVID releases)."""
+    if not text:
+        return False
+    for raw_line in text[:20000].splitlines():
+        for sent in _split_prose_sentences(raw_line.strip()):
+            s_low = sent.lower()
+            if "guidance" not in s_low and "outlook" not in s_low:
+                continue
+            if any(
+                boiler in s_low
+                for boiler in (
+                    "obligation to",
+                    "undertakes no",
+                    "duty to",
+                    "forward-looking statements",
+                    "litigation reform act",
+                )
+            ):
+                continue
+            if any(pat.search(sent) for pat in _GUIDANCE_WITHDRAWAL_PATTERNS):
+                return True
+    return False
+
+
+_ENDED_PERIOD_CLAUSE_RE = re.compile(
+    rf"\b(?:Three\s+Months|Quarter|Quarters|13\s+Weeks|12\s+Weeks)\s+Ended\s+"
+    rf"({MONTH_PATTERN}\s+[0-3]?\d\s*,\s*20[012]\d(?:\s*(?:and|,)\s*(?:{MONTH_PATTERN}\s+[0-3]?\d\s*,\s*)?20[012]\d)?)",
+    re.IGNORECASE,
+)
+
+
+def extract_reported_period_end_hint(
+    full_text: str,
+    tables: list[list[list[str]]] | None = None,
+) -> date | None:
+    """Infer the release's reported quarterly period-end date to prevent cross-quarter / 8-K/A hijacks."""
+    ended_dates: list[date] = []
+    search_blobs: list[str] = []
+    if tables:
+        for tbl in tables[:6]:
+            search_blobs.append(" ".join(" ".join(r) for r in tbl[:6]))
+    if full_text:
+        search_blobs.append(full_text[:3500])
+
+    for blob in search_blobs:
+        for m_clause in _ENDED_PERIOD_CLAUSE_RE.finditer(blob):
+            clause = m_clause.group(1)
+            first_m = DATE_MDY_RE.search(clause)
+            if first_m:
+                d0 = parse_english_date(first_m.group(1), first_m.group(2), first_m.group(3))
+                if d0 is not None:
+                    ended_dates.append(d0)
+                # Also handle "June 30, 2023 and 2024" where second year shares month/day of first_m!
+                for yr_str in re.findall(r"\b(20[012]\d)\b", clause):
+                    d_yr = parse_english_date(first_m.group(1), first_m.group(2), yr_str)
+                    if d_yr is not None:
+                        ended_dates.append(d_yr)
+            for dm in DATE_MDY_RE.finditer(clause):
+                d_val = parse_english_date(dm.group(1), dm.group(2), dm.group(3))
+                if d_val is not None:
+                    ended_dates.append(d_val)
+        if ended_dates:
+            return max(ended_dates)
+
+    # Headline quarter-year fallback (e.g., "Reports Fourth Quarter 2019 Results" or "1Q20 Financial Results")
+    head = (full_text or "")[:1400]
+    q_end_md = {1: (3, 31), 2: (6, 30), 3: (9, 30), 4: (12, 31)}
+    q_word_map = {"first": 1, "second": 2, "third": 3, "fourth": 4}
+    for line in head.splitlines()[:18]:
+        low = line.lower()
+        if any(skip in low for skip in ("guidance", "outlook", "schedules", "will host", "conference call")):
+            continue
+        m_w = _WORDED_QY_TOKEN_RE.search(line)
+        if m_w:
+            qn = q_word_map[m_w.group(1).lower()]
+            yr = _normalize_2_or_4_digit_year(m_w.group(2))
+            mm, dd = q_end_md[qn]
+            return date(yr, mm, dd)
+        m_s = _SHORTHAND_QY_TOKEN_RE.search(line)
+        if m_s:
+            qn = int(m_s.group(1) or m_s.group(2))
+            yr = _normalize_2_or_4_digit_year(m_s.group(3))
+            mm, dd = q_end_md[qn]
+            return date(yr, mm, dd)
+
+    return None
+
+
 _FORWARD_OR_YTD_DISQUALIFIER_RE = re.compile(
     r"\b(?:guidance|outlook|expect|expects|expected|estimates|estimating|projects|projected|forecast|"
     r"full[-\s]+year|fiscal[-\s]+year|six\s+months|nine\s+months|year[-\s]+to[-\s]+date|1H\d{2}|"
@@ -1264,6 +1612,8 @@ class ParsedReleaseBundle:
     neutered_narrative: str | None
     release_kind: str = "full_results_release"
     commentary_basis_differs_from_gaap: bool = False
+    reported_period_end_hint: date | None = None
+    guidance_withdrawn: bool = False
 
 
 def parse_complete_8k_release(
@@ -1273,6 +1623,7 @@ def parse_complete_8k_release(
     raw_8k_html: str | None = None,
     entity_name: str = "",
     ticker: str = "",
+    entity_aliases: tuple[str, ...] = (),
     peer_gazetteer: UniverseEntityGazetteer | None = None,
     reference_quarterly_revenue_usd: float | None = None,
     max_narrative_chars: int = 24000,
@@ -1297,12 +1648,20 @@ def parse_complete_8k_release(
             neutered_narrative=None,
             release_kind="missing_exhibit",
             commentary_basis_differs_from_gaap=False,
+            reported_period_end_hint=None,
+            guidance_withdrawn=False,
         )
 
     ex99_sha = hashlib.sha256(raw_ex99_html.encode("utf-8")).hexdigest()
     doc = parse_html_document_structured(raw_ex99_html)
     dateline_dt = extract_ex99_dateline_date(doc.full_text, period_end=period_end)
-    trev = extract_table_3m_revenue(doc.tables, period_end, full_text=doc.full_text)
+    trev = extract_table_3m_revenue(
+        doc.tables,
+        period_end,
+        full_text=doc.full_text,
+        table_captions=doc.table_captions,
+    )
+    reported_pe_hint = extract_reported_period_end_hint(doc.full_text, doc.tables)
     rel_kind = classify_release_document_kind(doc, trev)
     basis_diff = bool(_ADJUSTED_REVENUE_COMMENTARY_RE.search(doc.prose_narrative[:8000]))
 
@@ -1327,6 +1686,9 @@ def parse_complete_8k_release(
             table_captions=doc.table_captions,
             reference_quarterly_revenue_usd=ref_rev,
         )
+    guide_withdrawn = extract_guidance_withdrawal_flag(doc.prose_narrative) or extract_guidance_withdrawal_flag(
+        doc.full_text
+    )
 
     snippets = extract_driver_evidence_snippets(doc.prose_narrative, max_per_channel=2)
     prose_clipped = doc.prose_narrative[:max_narrative_chars]
@@ -1334,6 +1696,7 @@ def parse_complete_8k_release(
         prose_clipped,
         entity_name=entity_name,
         ticker=ticker,
+        entity_aliases=entity_aliases,
         header_sample=doc.full_text[:2000],
         peer_gazetteer=peer_gazetteer,
         mask_numbers=True,
@@ -1352,4 +1715,6 @@ def parse_complete_8k_release(
         neutered_narrative=neutered,
         release_kind=rel_kind,
         commentary_basis_differs_from_gaap=basis_diff,
+        reported_period_end_hint=reported_pe_hint,
+        guidance_withdrawn=guide_withdrawn,
     )

@@ -85,8 +85,8 @@ recast_flag_threshold_pct = 1.00
 require_q4_standalone_3m_table = true
 
 [splits]
-# Disjoint-issuer pre-2022 NLP annotation & audit splits (Track A)
-nlp_train = ["2013-01-01", "2016-12-31"]
+# Disjoint-issuer pre-2022 NLP annotation & audit splits (Track A; includes 2011-2015 early annotation material)
+nlp_train = ["2011-01-01", "2016-12-31"]
 nlp_threshold_dev = ["2017-01-01", "2017-12-31"]
 nlp_blind_audit = ["2018-01-01", "2019-12-31"]
 # Forecasting estimation, tuning, 16-quarter sealed evaluation, and reserved replication
