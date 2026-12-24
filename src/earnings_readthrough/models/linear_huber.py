@@ -48,6 +48,7 @@ class RegularizedHuberModel:
     huber_delta: float = 1.5
     max_iter: int = 25
     tol: float = 1e-5
+    use_mean_loss_and_fixed_delta: bool = False
     intercept_: float = 0.0
     coef_: tuple[float, ...] = ()
     feature_names_: tuple[str, ...] = ()
@@ -98,16 +99,24 @@ class RegularizedHuberModel:
 
         for _ in range(self.max_iter):
             resid = y - design @ beta
-            mad = float(_np.median(_np.abs(resid))) * 1.4826
-            sigma = max(mad, 0.5)
-            thresh = self.huber_delta * sigma
+            if self.use_mean_loss_and_fixed_delta:
+                sigma = 1.0
+                thresh = self.huber_delta
+            else:
+                mad = float(_np.median(_np.abs(resid))) * 1.4826
+                sigma = max(mad, 0.5)
+                thresh = self.huber_delta * sigma
             abs_r = _np.abs(resid)
             huber_w = _np.where(abs_r <= thresh, 1.0, thresh / _np.maximum(abs_r, 1e-9))
             w = base_w * huber_w
 
             xtw = design.T * w
-            lhs = xtw @ design + pen * max(n / 100.0, 1.0)
-            rhs = xtw @ y
+            if self.use_mean_loss_and_fixed_delta:
+                lhs = (xtw @ design) / n + pen
+                rhs = (xtw @ y) / n
+            else:
+                lhs = xtw @ design + pen * max(n / 100.0, 1.0)
+                rhs = xtw @ y
             beta_new = _np.linalg.solve(lhs + 1e-10 * _np.eye(p + 1), rhs)
             if float(_np.max(_np.abs(beta_new - beta))) < self.tol:
                 beta = beta_new
@@ -145,16 +154,21 @@ class RegularizedHuberModel:
         ]
         sorted_y = sorted(y_vals)
         beta = [sorted_y[n // 2]] + [0.0] * p
-        eff_pen = self.l2_penalty * max(n / 100.0, 1.0)
+        eff_pen = self.l2_penalty if self.use_mean_loss_and_fixed_delta else (self.l2_penalty * max(n / 100.0, 1.0))
+        norm_div = float(n) if self.use_mean_loss_and_fixed_delta else 1.0
 
         for _ in range(self.max_iter):
             resids = [
                 y_vals[i] - sum(design[i][k] * beta[k] for k in range(p + 1))
                 for i in range(n)
             ]
-            abs_sorted = sorted(abs(r) for r in resids)
-            sigma = max(abs_sorted[n // 2] * 1.4826, 0.5)
-            thresh = self.huber_delta * sigma
+            if self.use_mean_loss_and_fixed_delta:
+                sigma = 1.0
+                thresh = self.huber_delta
+            else:
+                abs_sorted = sorted(abs(r) for r in resids)
+                sigma = max(abs_sorted[n // 2] * 1.4826, 0.5)
+                thresh = self.huber_delta * sigma
 
             w = [
                 base_w[i] * (1.0 if abs(resids[i]) <= thresh else thresh / max(abs(resids[i]), 1e-9))
@@ -164,7 +178,7 @@ class RegularizedHuberModel:
             lhs = [[0.0] * (p + 1) for _ in range(p + 1)]
             rhs = [0.0] * (p + 1)
             for i in range(n):
-                wi = w[i]
+                wi = w[i] / norm_div
                 di = design[i]
                 yi = y_vals[i]
                 for a in range(p + 1):

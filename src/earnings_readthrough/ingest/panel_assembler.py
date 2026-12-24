@@ -1,47 +1,53 @@
-"""Point-in-Time Forecasting Panel, Rolling Cross-Month Peer Matcher & Flat Edge-Table Assembler.
+"""Point-in-Time Forecasting Panel, Real-Time Trigger Clock & Attrition-Tracked Assembler.
 
-Joins `universe_quarters`, `releases_8k_parsed`, and monthly `OpenTNIC-PIT` / `SIC-3` peer
-graphs under the Asymmetric Four-Clock (`pit_clock.py`) with zero look-ahead leakage:
-  1. Monthly Point-in-Time 10-K Competitor Graphs (`monthly_pit_graph_cutoff(period_end) <= period_end`):
-     Eliminates the `cal_q` bucketing leak where July-31 off-cycle reporters could see August or
-     September 10-Ks, and handles 52/53-week off-end dates (`2024-06-28`, `2024-08-03`) strictly.
-  2. Rolling Date-Window Peer Lookup Across All Active Firms:
-     Pairs both `strict_aligned` peers (`|e_i - e_j| <= 7d`) and optional cross-month
-     `staggered_bellwether` peers (`20 <= e_i - e_j <= 45d`, e.g., June-30 Microsoft/ServiceNow
-     informing July-31 Salesforce/Workday/Nvidia/Walmart) seamlessly across month boundaries.
-  3. Dual Canonical Decision Clocks (`pre_target_3d` and `first_peer_plus_1d`):
-     Guarantees `forecast_tau_et < target_earliest_reveal_et` for 100% of rows, retaining
-     first-in-cluster bellwethers with `0` earlier peers so their out-of-sample `M1` forecasts
-     populate `m1_lookup` for subsequent followers.
-  4. Flat Relational Storage (`AssembledPanel`: `target_rows` + `peer_edges`):
-     Keeps Parquet-native scalar tables free of 768-float embedding duplication, with lossless
-     round-trip helpers (`rehydrate_panel_rows_from_tables`, `flatten_panel_rows_to_tables`).
+Supports three decision-clock modes sharing a monthly point-in-time 10-K peer graph cache:
+  1. `"first_peer_plus_1bd"` (V2 Primary Real-Time Event-Triggered Clock):
+     - Freezes each firm's top-5 product peers (`<= 18m` old 10-K Item 1 unigram+bigram TF-IDF)
+       and pre-season baseline growth `b(i,q) = g(i,q-1)` at 23:59:59 ET on quarter-end `t_0`.
+     - Identifies the earliest reporting peer `j*` among the frozen 5 (ties broken by higher
+       cosine similarity, then lower CIK; ignores non-results call-schedule notices).
+     - NEVER replaces `j*` after seeing extraction failures: if `j*` fails extraction, records
+       an explicit failure in `attrition_ledger` and stops for that row.
+     - Issues one forecast at `23:59:59 ET` on the next EDGAR business day (`+extra_lead_bdays`)
+       if and only if Target `i` has remained completely silent (no preliminary or full release
+       on or before the cutoff). Also counts other known early reporters in the same 2-digit SIC.
+  2. `"pre_target_3d"` (Event-Time Trajectory Clock `tau = t_reveal - k days`).
+  3. `"first_peer_plus_1d"` (V1 Legacy Calendar-Day Clock).
 """
 
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 import calendar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+import json
 import math
 import statistics
 from typing import Any
 
 from earnings_readthrough.config import ProtocolConfig
 from earnings_readthrough.graph.tnic_pit import (
+    PeerEdge,
     PointInTimeGraphSnapshot,
     TargetGraphStats,
     build_pit_competitor_graph,
     extract_active_10k_fingerprint,
 )
+from earnings_readthrough.ingest.attrition_ledger import (
+    CandidateAttritionRow,
+    summarize_cohort_flow_table,
+)
 from earnings_readthrough.pit_clock import (
     EarningsReleaseTimestamps,
+    compute_forecast_cutoff_from_peer_et,
+    compute_peer_dissemination_date_et,
     end_of_day_et,
     evaluate_peer_target_clock,
     parse_edgar_acceptance_et,
     resolve_target_earliest_reveal,
 )
+from earnings_readthrough.xbrl_engine import reconcile_first_release_and_xbrl
 
 EMBEDDING_KEYS_EXCLUDED_FROM_EDGES = frozenset({"release_embedding", "driver_span_embedding"})
 
@@ -56,16 +62,12 @@ class AssembledPanel:
     target_rows: list[dict[str, Any]]
     peer_edges: list[dict[str, Any]]
     graph_diagnostics: dict[str, Any]
+    attrition_ledger: list[dict[str, Any]] = field(default_factory=list)
+    cohort_flow_summary: dict[str, Any] = field(default_factory=dict)
 
 
 def monthly_pit_graph_cutoff(period_end: date) -> date:
-    """Map any fiscal `period_end` to a shared monthly 10-K graph cutoff strictly `<= period_end`.
-
-    - Calendar month-end (`2024-06-30`, `2024-07-31`, `2024-09-30`) -> exact `period_end`.
-    - Late-month 52/53-week Friday/Saturday (`day >= 25`, e.g. `2024-06-28`) -> `YYYY-MM-25`.
-    - Early-month 52/53-week spill (`day < 25`, e.g. `2024-08-03`, `2025-01-03`) -> prior month-end
-      (`2024-07-31`, `2024-12-31`).
-    """
+    """Map any fiscal `period_end` to a shared monthly 10-K graph cutoff strictly `<= period_end`."""
     last_dom = calendar.monthrange(period_end.year, period_end.month)[1]
     if period_end.day == last_dom:
         return period_end
@@ -86,6 +88,10 @@ def _parse_opt_dt_et(val: Any, fallback_d: date | None = None) -> datetime | Non
     return parse_edgar_acceptance_et(str(val), fallback_d)
 
 
+def _is_nan_or_none(val: Any) -> bool:
+    return val is None or (isinstance(val, float) and math.isnan(val))
+
+
 def precompute_monthly_pit_graphs(
     universe_rows: list[dict[str, Any]],
     item1_rows: list[dict[str, Any]],
@@ -100,12 +106,17 @@ def precompute_monthly_pit_graphs(
         pe = date.fromisoformat(str(u["period_end"])[:10])
         unique_cutoffs.add(monthly_pit_graph_cutoff(pe))
 
+    max_age = cfg.graph.max_10k_age_days
+    ngram_max = cfg.graph.ngram_max
+    peer_scope = cfg.graph.peer_sic_scope
+    anon_names = cfg.graph.anonymize_names_and_tickers
+
     graph_by_cutoff_iso: dict[str, PointInTimeGraphSnapshot] = {}
     snap_by_fingerprint: dict[tuple[tuple[str, str], ...], PointInTimeGraphSnapshot] = {}
 
     for cutoff in sorted(unique_cutoffs):
         c_iso = cutoff.isoformat()
-        fp = extract_active_10k_fingerprint(item1_rows, cutoff)
+        fp = extract_active_10k_fingerprint(item1_rows, cutoff, max_10k_age_days=max_age)
         cached = snap_by_fingerprint.get(fp)
         if cached is not None:
             graph_by_cutoff_iso[c_iso] = PointInTimeGraphSnapshot(
@@ -123,8 +134,12 @@ def precompute_monthly_pit_graphs(
             item1_rows=item1_rows,
             sic_by_cik=sic_by_cik,
             as_of_date=cutoff,
-            top_k=cfg.models.top_k_peers,
+            top_k=cfg.graph.top_k_peers,
             use_scipy_if_available=use_scipy_if_available,
+            max_10k_age_days=max_age,
+            ngram_max=ngram_max,
+            peer_sic_scope=peer_scope,
+            anonymize_names=anon_names,
         )
         snap_by_fingerprint[fp] = snap
         graph_by_cutoff_iso[c_iso] = snap
@@ -177,27 +192,185 @@ def flatten_panel_rows_to_tables(
     return target_rows, peer_edges
 
 
+def _resolve_firm_quarter_8k_and_outcome(
+    u: dict[str, Any],
+    releases_by_accn: dict[str, dict[str, Any]],
+    cfg: ProtocolConfig,
+) -> dict[str, Any]:
+    """Screen all post-quarter candidate 8-Ks (skipping call notices, logging prelim dates)
+    and reconcile the authoritative first-release 3M GAAP revenue against XBRL.
+    """
+    cik = str(u["cik"])
+    pe_str = str(u["period_end"])[:10]
+    pe = date.fromisoformat(pe_str)
+
+    cand_accns: list[str] = []
+    raw_cand_json = u.get("candidate_8k_accessions_json")
+    if raw_cand_json and isinstance(raw_cand_json, str):
+        try:
+            cand_accns = [str(x) for x in json.loads(raw_cand_json) if x]
+        except json.JSONDecodeError:
+            cand_accns = []
+    main_acc8 = str(u["eight_k_accession"]) if u.get("eight_k_accession") else None
+    if main_acc8 and main_acc8 not in cand_accns:
+        cand_accns.append(main_acc8)
+
+    selected_rel: dict[str, Any] | None = None
+    selected_acc8: str | None = main_acc8
+    prelim_d = _parse_opt_date(u.get("prelim_8k_date"))
+    other_pre_d: date | None = None
+
+    for acc_c in cand_accns:
+        rel_c = releases_by_accn.get(acc_c)
+        if rel_c is None:
+            continue
+        rkind = str(rel_c.get("release_kind") or "full_results_release")
+        fdt_c = _parse_opt_date(rel_c.get("filing_date"))
+        if rkind == "call_notice_or_schedule":
+            # A call schedule notice (e.g., Terex Oct 21) is neither a results release nor a revenue reveal!
+            if selected_acc8 == acc_c:
+                selected_acc8 = None
+            continue
+        if rkind == "preliminary_results":
+            if fdt_c and (prelim_d is None or fdt_c < prelim_d):
+                prelim_d = fdt_c
+            if selected_acc8 == acc_c:
+                selected_acc8 = None
+            continue
+        if rkind == "full_results_release":
+            selected_rel = rel_c
+            selected_acc8 = acc_c
+            break
+        if selected_rel is None:
+            selected_rel = rel_c
+            selected_acc8 = acc_c
+
+    if selected_rel is None and selected_acc8 and selected_acc8 in releases_by_accn:
+        cand_r = releases_by_accn[selected_acc8]
+        if str(cand_r.get("release_kind") or "") != "call_notice_or_schedule":
+            selected_rel = cand_r
+
+    if selected_rel is not None and selected_acc8 != main_acc8:
+        fdate8 = _parse_opt_date(selected_rel.get("filing_date"))
+        acc8_et = _parse_opt_dt_et(selected_rel.get("acceptance_et"), fdate8)
+        rdate8 = _parse_opt_date(selected_rel.get("report_date"))
+    elif selected_acc8 is not None:
+        fdate8 = _parse_opt_date(u.get("eight_k_filing_date"))
+        acc8_et = _parse_opt_dt_et(u.get("eight_k_acceptance_et"), fdate8)
+        rdate8 = _parse_opt_date(u.get("eight_k_report_date"))
+    else:
+        fdate8 = None
+        acc8_et = None
+        rdate8 = None
+
+    fdate10 = _parse_opt_date(u.get("ten_qk_filing_date"))
+    acc10_et = _parse_opt_dt_et(u.get("ten_qk_acceptance_et"), fdate10)
+    item202_d = _parse_opt_date(selected_rel.get("item202_issue_date")) if selected_rel else None
+    ex99_d = _parse_opt_date(selected_rel.get("ex99_dateline_date")) if selected_rel else None
+
+    ev_ts = EarningsReleaseTimestamps(
+        cik=cik,
+        ticker=str(u["ticker"]),
+        period_end=pe,
+        eight_k_accession=selected_acc8,
+        eight_k_filing_date=fdate8,
+        eight_k_acceptance_et=acc8_et,
+        eight_k_report_date=rdate8,
+        item202_issue_date=item202_d,
+        ex99_dateline_date=ex99_d,
+        prelim_8k_date=prelim_d,
+        ten_qk_filing_date=fdate10,
+        ten_qk_acceptance_et=acc10_et,
+        other_8k_preannounce_date=other_pre_d,
+    )
+
+    ex99_cur = (
+        float(selected_rel["ex99_table_revenue_usd"])
+        if selected_rel and not _is_nan_or_none(selected_rel.get("ex99_table_revenue_usd"))
+        else None
+    )
+    ex99_pri = (
+        float(selected_rel["ex99_table_prior_usd"])
+        if selected_rel and not _is_nan_or_none(selected_rel.get("ex99_table_prior_usd"))
+        else None
+    )
+    # Backward compatibility for synthetic/legacy release dicts providing ex99_table_yoy_pp + ex99_table_revenue_usd without ex99_table_prior_usd
+    if (
+        ex99_pri is None
+        and ex99_cur is not None
+        and selected_rel
+        and not _is_nan_or_none(selected_rel.get("ex99_table_yoy_pp"))
+    ):
+        g_tmp = float(selected_rel["ex99_table_yoy_pp"])
+        if g_tmp > -99.0:
+            ex99_pri = ex99_cur / (1.0 + g_tmp / 100.0)
+
+    xbrl_cur = float(u["xbrl_revenue_usd"]) if not _is_nan_or_none(u.get("xbrl_revenue_usd")) else None
+    xbrl_pri = float(u["xbrl_prior_year_usd"]) if not _is_nan_or_none(u.get("xbrl_prior_year_usd")) else None
+    xbrl_yoy = float(u["xbrl_yoy_growth_pp"]) if not _is_nan_or_none(u.get("xbrl_yoy_growth_pp")) else None
+    xbrl_orig_pri = (
+        float(u["xbrl_orig_prior_year_usd"])
+        if not _is_nan_or_none(u.get("xbrl_orig_prior_year_usd"))
+        else xbrl_pri
+    )
+
+    rec_res = reconcile_first_release_and_xbrl(
+        fiscal_quarter_hint=str(u.get("fiscal_quarter_hint") or "Q?"),
+        ex99_current_usd=ex99_cur,
+        ex99_prior_usd=ex99_pri,
+        ex99_has_explicit_3m_header=bool(
+            selected_rel.get("ex99_has_explicit_3m_header", True) if selected_rel else True
+        ),
+        ex99_quarantine_reason=(selected_rel.get("ex99_quarantine_reason") if selected_rel else None),
+        xbrl_current_usd=xbrl_cur,
+        xbrl_prior_usd=xbrl_pri,
+        xbrl_yoy_pp=xbrl_yoy,
+        xbrl_derivation=str(u.get("xbrl_derivation") or "standalone_3m"),
+        xbrl_orig_prior_usd=xbrl_orig_pri,
+        xbrl_has_discontinued_ops=bool(u.get("xbrl_has_discontinued_ops", False)),
+        require_q4_3m_table=cfg.xbrl.require_q4_standalone_3m_table,
+        max_dollar_diff_pct=cfg.xbrl.reconciliation_max_dollar_diff_pct,
+        max_yoy_diff_pp=cfg.xbrl.reconciliation_max_yoy_diff_pp,
+        recast_flag_threshold_pct=cfg.xbrl.recast_flag_threshold_pct,
+    )
+
+    return {
+        "ts": ev_ts,
+        "rel": selected_rel,
+        "row": u,
+        "reconciliation": rec_res,
+    }
+
+
 def assemble_point_in_time_panel_tables(
     universe_rows: list[dict[str, Any]],
     release_rows: list[dict[str, Any]],
     item1_rows: list[dict[str, Any]],
     cfg: ProtocolConfig,
-    clock_mode: str = "pre_target_3d",  # "pre_target_3d" | "first_peer_plus_1d"
+    clock_mode: str = "pre_target_3d",  # "first_peer_plus_1bd" | "pre_target_3d" | "first_peer_plus_1d"
     tau_offset_days: int = -3,
-    allow_staggered_bellwethers: bool = True,
+    allow_staggered_bellwethers: bool | None = None,
+    extra_lead_business_days: int = 0,
     graph_cache: dict[str, PointInTimeGraphSnapshot] | None = None,
 ) -> AssembledPanel:
-    """Assemble flat `(target_rows, peer_edges)` under monthly PIT graphs and rolling peer lookup."""
-    if clock_mode not in {"pre_target_3d", "first_peer_plus_1d"}:
+    """Assemble flat `(target_rows, peer_edges)` with full population-at-risk attrition logging."""
+    if clock_mode not in {"first_peer_plus_1bd", "pre_target_3d", "first_peer_plus_1d"}:
         raise ValueError(f"Unknown clock_mode: {clock_mode}")
+
+    if allow_staggered_bellwethers is None:
+        eff_allow_staggered = (
+            False if clock_mode == "first_peer_plus_1bd" else cfg.clock.allow_staggered_bellwethers_in_primary
+        )
+    else:
+        eff_allow_staggered = allow_staggered_bellwethers
 
     releases_by_accn: dict[str, dict[str, Any]] = {
         str(r["accession_number"]): r for r in release_rows if r.get("accession_number")
     }
 
-    # Index firm quarterly history sorted by period_end ordinal for fast bisect lookups
     by_cik: dict[str, list[dict[str, Any]]] = {}
     sic_by_cik: dict[str, int] = {}
+    ciks_by_sic2: dict[int, list[str]] = {}
     ciks_by_sic3: dict[int, list[str]] = {}
 
     for u in universe_rows:
@@ -206,32 +379,9 @@ def assemble_point_in_time_panel_tables(
         by_cik.setdefault(cik, []).append(u)
         if cik not in sic_by_cik:
             sic_by_cik[cik] = sic
+            ciks_by_sic2.setdefault(sic // 100, []).append(cik)
             ciks_by_sic3.setdefault(sic // 10, []).append(cik)
 
-    pe_ords_by_cik: dict[str, list[int]] = {}
-    # Pre-parsed (pe_ord, first_filed_ord, yoy_pp, rev_usd) tuples per CIK for 40x faster PIT history checks
-    hist_tuples_by_cik: dict[str, list[tuple[int, int, float | None, float, dict[str, Any]]]] = {}
-
-    for cik, rows in by_cik.items():
-        rows.sort(key=lambda r: str(r["period_end"])[:10])
-        ords: list[int] = []
-        htuples: list[tuple[int, int, float | None, float, dict[str, Any]]] = []
-        for r in rows:
-            pe_ord = date.fromisoformat(str(r["period_end"])[:10]).toordinal()
-            ff_ord = date.fromisoformat(str(r["xbrl_first_filed_date"])[:10]).toordinal()
-            raw_yoy = r.get("xbrl_yoy_growth_pp")
-            yoy_val = (
-                None
-                if raw_yoy is None or (isinstance(raw_yoy, float) and math.isnan(raw_yoy))
-                else float(raw_yoy)
-            )
-            rev_val = float(r.get("xbrl_revenue_usd") or 0.0)
-            ords.append(pe_ord)
-            htuples.append((pe_ord, ff_ord, yoy_val, rev_val, r))
-        pe_ords_by_cik[cik] = ords
-        hist_tuples_by_cik[cik] = htuples
-
-    # Pre-build EarningsReleaseTimestamps per (cik, period_end_str)
     event_meta: dict[tuple[str, str], dict[str, Any]] = {}
     ordered_universe: list[dict[str, Any]] = []
 
@@ -245,38 +395,47 @@ def assemble_point_in_time_panel_tables(
         u_copy["period_end"] = pe_str
         u_copy["calendar_quarter"] = cal_q
         ordered_universe.append(u_copy)
+        event_meta[(cik, pe_str)] = _resolve_firm_quarter_8k_and_outcome(u_copy, releases_by_accn, cfg)
 
-        acc8 = u.get("eight_k_accession")
-        rel = releases_by_accn.get(str(acc8)) if acc8 else None
-        fdate8 = _parse_opt_date(u.get("eight_k_filing_date"))
-        acc8_et = _parse_opt_dt_et(u.get("eight_k_acceptance_et"), fdate8)
-        rdate8 = _parse_opt_date(u.get("eight_k_report_date"))
-        prelim_d = _parse_opt_date(u.get("prelim_8k_date"))
-        fdate10 = _parse_opt_date(u.get("ten_qk_filing_date"))
-        acc10_et = _parse_opt_dt_et(u.get("ten_qk_acceptance_et"), fdate10)
+    # Index firm quarterly history strictly using each prior filing's own as-first-reported growth
+    # (NEVER allowing a later recast comparator to rewrite a prior quarter's growth rate!)
+    pe_ords_by_cik: dict[str, list[int]] = {}
+    # Tuple: (pe_ord, earliest_known_ord, first_release_yoy_pp, first_release_rev_usd, row_dict)
+    hist_tuples_by_cik: dict[str, list[tuple[int, int, float | None, float, dict[str, Any]]]] = {}
 
-        item202_d = _parse_opt_date(rel.get("item202_issue_date")) if rel else None
-        ex99_d = _parse_opt_date(rel.get("ex99_dateline_date")) if rel else None
+    for cik, rows in by_cik.items():
+        rows.sort(key=lambda r: str(r["period_end"])[:10])
+        ords: list[int] = []
+        htuples: list[tuple[int, int, float | None, float, dict[str, Any]]] = []
+        for r in rows:
+            pe_str = str(r["period_end"])[:10]
+            pe_ord = date.fromisoformat(pe_str).toordinal()
+            meta_r = event_meta[(cik, pe_str)]
+            rec_r = meta_r["reconciliation"]
+            ev_r: EarningsReleaseTimestamps = meta_r["ts"]
 
-        ev_ts = EarningsReleaseTimestamps(
-            cik=cik,
-            ticker=str(u["ticker"]),
-            period_end=pe,
-            eight_k_accession=str(acc8) if acc8 else None,
-            eight_k_filing_date=fdate8,
-            eight_k_acceptance_et=acc8_et,
-            eight_k_report_date=rdate8,
-            item202_issue_date=item202_d,
-            ex99_dateline_date=ex99_d,
-            prelim_8k_date=prelim_d,
-            ten_qk_filing_date=fdate10,
-            ten_qk_acceptance_et=acc10_et,
-        )
-        event_meta[(cik, pe_str)] = {"ts": ev_ts, "rel": rel, "row": u_copy}
+            # Earliest date when this quarter's own number became publicly available
+            ff_d = date.fromisoformat(str(r["xbrl_first_filed_date"])[:10])
+            if ev_r.eight_k_filing_date is not None and ev_r.eight_k_filing_date < ff_d:
+                known_d = ev_r.eight_k_filing_date
+            else:
+                known_d = ff_d
+
+            if clock_mode == "first_peer_plus_1bd":
+                yoy_val = rec_r.yoy_growth_pp if rec_r.valid else None
+                rev_val = float(rec_r.current_3m_revenue_usd or r.get("xbrl_revenue_usd") or 0.0)
+            else:
+                raw_yoy = r.get("xbrl_yoy_growth_pp")
+                yoy_val = None if _is_nan_or_none(raw_yoy) else float(raw_yoy)
+                rev_val = float(r.get("xbrl_revenue_usd") or 0.0)
+
+            ords.append(pe_ord)
+            htuples.append((pe_ord, known_d.toordinal(), yoy_val, rev_val, r))
+        pe_ords_by_cik[cik] = ords
+        hist_tuples_by_cik[cik] = htuples
 
     ordered_universe.sort(key=lambda r: (str(r["period_end"]), str(r["cik"])))
 
-    # Build or reuse monthly OpenTNIC-PIT graph snapshots
     graphs = (
         graph_cache
         if graph_cache is not None
@@ -286,35 +445,94 @@ def assemble_point_in_time_panel_tables(
     strict_max_d = cfg.clock.strict_period_end_alignment_max_days
     eff_staggered_win = (
         cfg.clock.staggered_bellwether_period_diff_days
-        if allow_staggered_bellwethers
+        if eff_allow_staggered
         else (9999, 9998)
     )
     max_lookback_pe_days = (
-        max(strict_max_d, eff_staggered_win[1]) if allow_staggered_bellwethers else strict_max_d
+        max(strict_max_d, eff_staggered_win[1]) if eff_allow_staggered else strict_max_d
     )
 
-    clock_tag = (
-        f"pre_target_{abs(tau_offset_days)}d"
-        if clock_mode == "pre_target_3d"
-        else "first_peer_plus_1d"
-    )
+    if clock_mode == "pre_target_3d":
+        clock_tag = f"pre_target_{abs(tau_offset_days)}d"
+    elif clock_mode == "first_peer_plus_1bd":
+        b_days = cfg.clock.forecast_cutoff_business_days_after_first_peer + max(extra_lead_business_days, 0)
+        clock_tag = f"first_peer_plus_{b_days}bd"
+    else:
+        clock_tag = "first_peer_plus_1d"
 
     target_rows: list[dict[str, Any]] = []
     peer_edges: list[dict[str, Any]] = []
+    attrition_rows: list[dict[str, Any]] = []
+
+    def _prior_baseline_b_at_quarter_close(cik_k: str, pe_k_ord: int) -> tuple[float | None, float | None]:
+        """Return `(b_{k,q} = g_{k,q-1}, R_{k,q-4})` frozen strictly at quarter-close `pe_k_ord`."""
+        hk = [
+            ht
+            for ht in hist_tuples_by_cik.get(cik_k, ())
+            if ht[0] < pe_k_ord and ht[1] <= pe_k_ord and ht[2] is not None
+        ]
+        if not hk:
+            return None, None
+        b_val = float(hk[-1][2])  # type: ignore[arg-type]
+        # Known year-ago quarter revenue strictly filed <= pe_k_ord
+        yago = [ht[3] for ht in hk if 350 <= (pe_k_ord - ht[0]) <= 378 and ht[3] > 0]
+        r_lag4 = float(yago[-1]) if yago else (float(hk[-4][3]) if len(hk) >= 4 and hk[-4][3] > 0 else None)
+        return b_val, r_lag4
 
     for u in ordered_universe:
-        y_target = u.get("xbrl_yoy_growth_pp")
-        if y_target is None or (isinstance(y_target, float) and math.isnan(y_target)):
-            continue
-
         cik_i = str(u["cik"])
+        tkr_i = str(u["ticker"])
+        sic_i = int(u["sic"])
+        sic2_i = sic_i // 100
+        sic3_i = sic_i // 10
+        sec_i = str(u["sector"])
+        cal_q = str(u["calendar_quarter"])
+        split_i = str(u["split_name"])
         pe_i_str = str(u["period_end"])
         pe_i = date.fromisoformat(pe_i_str)
         pe_i_ord = pe_i.toordinal()
         t0_i = pe_i
         t0_i_ord = pe_i_ord
 
-        # Strictly point-in-time monthly 10-K competitor graph snapshot (cutoff <= pe_i ALWAYS)
+        meta_i = event_meta[(cik_i, pe_i_str)]
+        ev_i: EarningsReleaseTimestamps = meta_i["ts"]
+        rel_i = meta_i["rel"]
+        rec_i = meta_i["reconciliation"]
+
+        def _log_drop(stage: str, reason: str, **extra: Any) -> None:
+            attrition_rows.append(
+                CandidateAttritionRow(
+                    target_cik=cik_i,
+                    ticker=tkr_i,
+                    sic=sic_i,
+                    sic2=sic2_i,
+                    sector=sec_i,
+                    calendar_quarter=cal_q,
+                    period_end=pe_i_str,
+                    split_name=split_i,
+                    eligible=False,
+                    exclusion_stage=stage,
+                    exclusion_reason=reason,
+                    target_8k_accession=ev_i.eight_k_accession,
+                    target_ex99_sha256=str(rel_i.get("ex99_sha256")) if (rel_i and rel_i.get("ex99_sha256")) else None,
+                    is_recast_denominator=rec_i.is_recast_denominator,
+                    **extra,
+                ).to_dict()
+            )
+
+        # Outcome verification
+        if clock_mode == "first_peer_plus_1bd":
+            if not rec_i.valid or rec_i.yoy_growth_pp is None:
+                _log_drop("03_outcome_and_xbrl_reconciliation", rec_i.quarantine_reason or "invalid_outcome")
+                continue
+            y_target_val = float(rec_i.yoy_growth_pp)
+        else:
+            raw_yt = u.get("xbrl_yoy_growth_pp")
+            if _is_nan_or_none(raw_yt):
+                _log_drop("03_outcome_and_xbrl_reconciliation", "missing_xbrl_yoy_growth")
+                continue
+            y_target_val = float(raw_yt)
+
         g_cutoff = monthly_pit_graph_cutoff(pe_i)
         assert g_cutoff <= pe_i, f"PIT violation: graph cutoff {g_cutoff} > period_end {pe_i}"
         g_cutoff_iso = g_cutoff.isoformat()
@@ -323,34 +541,43 @@ def assemble_point_in_time_panel_tables(
             cik_i, TargetGraphStats(total_rivals=0, tnic_hhi=1.0, top_k_excess_sim_sum=0.0)
         )
 
-        meta_i = event_meta[(cik_i, pe_i_str)]
-        ev_i: EarningsReleaseTimestamps = meta_i["ts"]
         try:
             rev_i = resolve_target_earliest_reveal(ev_i)
         except ValueError:
+            _log_drop("07_target_silence_at_forecast_cutoff", "missing_target_reveal_timestamp")
             continue
         if rev_i.has_conflict_warning:
+            _log_drop("07_target_silence_at_forecast_cutoff", "target_timestamp_conflict")
             continue
 
-        # 1. Strictly point-in-time own-history lags (only prior quarters whose 10-Q/10-K filed <= t0_i)
+        # 1. Strictly point-in-time own-history lags (only prior quarters already disclosed <= t0_i)
         hist_i = [
             ht
             for ht in hist_tuples_by_cik[cik_i]
             if ht[0] < pe_i_ord and ht[1] <= t0_i_ord and ht[2] is not None
         ]
         if len(hist_i) < 4:
+            _log_drop("04_prior_history_and_baseline_b", f"insufficient_prior_quarters_{len(hist_i)}")
             continue
 
         lags = [float(ht[2]) for ht in hist_i[-4:] if ht[2] is not None]
         y_lag4, y_lag3, y_lag2, y_lag1 = lags[0], lags[1], lags[2], lags[3]
+        b_target_pp = y_lag1
+        r_target_revision_pp = round(y_target_val - b_target_pp, 4)
         qoq_accel = y_lag1 - y_lag2
+
+        yago_matches = [ht[3] for ht in hist_i if 350 <= (pe_i_ord - ht[0]) <= 378 and ht[3] > 0]
+        r_lag4_usd = float(yago_matches[-1]) if yago_matches else float(hist_i[-4][3])
+        if r_lag4_usd <= 0:
+            _log_drop("04_prior_history_and_baseline_b", "nonpositive_prior_year_revenue_base")
+            continue
 
         recent_vals = [float(ht[2]) for ht in hist_i[-8:] if ht[2] is not None]
         diffs = [abs(recent_vals[k] - recent_vals[k - 1]) for k in range(1, len(recent_vals))]
         raw_sigma = statistics.mean(diffs) if diffs else cfg.models.surprise_volatility_floor_pp
         sigma_i = max(raw_sigma, cfg.models.surprise_volatility_floor_pp)
 
-        # Prior-quarter management guidance (from t-1's 8-K filed <= t0_i)
+        # Prior-quarter management guidance (from q-1's 8-K filed <= t0_i)
         prev_q_row = hist_i[-1][4]
         prev_acc8 = prev_q_row.get("eight_k_accession")
         prev_rel = releases_by_accn.get(str(prev_acc8)) if prev_acc8 else None
@@ -370,14 +597,12 @@ def assemble_point_in_time_panel_tables(
                     guidance_implied_yoy_pp = g_mid
                     guidance_width_pp = g_hi - g_lo
                 elif g_unit == "USD":
-                    r_lag4_usd = hist_i[-4][3]
                     if r_lag4_usd > 0 and 0.25 <= (g_mid / r_lag4_usd) <= 4.0:
                         has_guidance = 1
                         guidance_implied_yoy_pp = 100.0 * (g_mid - r_lag4_usd) / r_lag4_usd
                         guidance_width_pp = 100.0 * (g_hi - g_lo) / r_lag4_usd
 
-        # Prior-quarter (t-1) SIC-3 median YoY growth known strictly as of t0_i
-        sic3_i = int(u["sic"]) // 10
+        # Prior-quarter (q-1) SIC-3 median YoY growth known strictly as of t0_i
         prior_sic3_vals: list[float] = []
         lo_prior_ord = pe_i_ord - 135
         hi_prior_ord = pe_i_ord - 45
@@ -397,16 +622,310 @@ def assemble_point_in_time_panel_tables(
                 prior_sic3_vals.append(best_yoy)
         prior_sic3_median = statistics.median(prior_sic3_vals) if prior_sic3_vals else y_lag1
 
-        # 2. Rolling date-window candidate peer lookup across month & calendar-quarter boundaries
-        tnic_edges = {
-            e.peer_cik: e.normalized_weight for e in tnic_snap.peers_by_target.get(cik_i, ())
+        # =====================================================================
+        # BRANCH A: V2 PRIMARY REAL-TIME TRIGGER CLOCK (`first_peer_plus_1bd`)
+        # =====================================================================
+        if clock_mode == "first_peer_plus_1bd":
+            frozen_peers: tuple[PeerEdge, ...] = tnic_snap.peers_by_target.get(cik_i, ())
+            if not frozen_peers:
+                _log_drop("05_frozen_peer_graph_at_quarter_close", "no_eligible_10k_peers_in_sic2")
+                continue
+
+            # Find all frozen top-5 peers that filed a post-quarter 8-K for this aligned quarter
+            peer_release_candidates: list[tuple[date, float, str, PeerEdge, dict[str, Any]]] = []
+            for p_edge in frozen_peers:
+                cik_j = p_edge.peer_cik
+                ords_j = pe_ords_by_cik.get(cik_j)
+                if not ords_j:
+                    continue
+                j_lo = bisect_left(ords_j, pe_i_ord - strict_max_d)
+                j_hi = bisect_right(ords_j, pe_i_ord + strict_max_d)
+                if j_lo >= j_hi:
+                    continue
+                best_j_row = min(
+                    (by_cik[cik_j][idx_j] for idx_j in range(j_lo, j_hi)),
+                    key=lambda rj: abs(pe_i_ord - date.fromisoformat(str(rj["period_end"])[:10]).toordinal()),
+                )
+                pe_j_str = str(best_j_row["period_end"])[:10]
+                meta_j = event_meta[(cik_j, pe_j_str)]
+                ev_j: EarningsReleaseTimestamps = meta_j["ts"]
+                if ev_j.eight_k_accession is None or (
+                    ev_j.eight_k_acceptance_et is None and ev_j.eight_k_filing_date is None
+                ):
+                    continue
+                d_avail_j = compute_peer_dissemination_date_et(
+                    ev_j,
+                    dissemination_cutoff_hour=cfg.clock.edgar_dissemination_cutoff_hour_et,
+                    dissemination_cutoff_minute=cfg.clock.edgar_dissemination_cutoff_minute_et,
+                )
+                peer_release_candidates.append((d_avail_j, -p_edge.raw_cosine, cik_j, p_edge, meta_j))
+
+            if not peer_release_candidates:
+                _log_drop("06_primary_peer_trigger_and_extraction", "no_frozen_peer_reported_8k")
+                continue
+
+            # Deterministic First Peer Rule: earliest dissemination date; ties -> higher cosine, then lower CIK!
+            peer_release_candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+            d_avail_star, _, cik_star, edge_star, meta_star = peer_release_candidates[0]
+            ev_star: EarningsReleaseTimestamps = meta_star["ts"]
+            rel_star = meta_star["rel"]
+            rec_star = meta_star["reconciliation"]
+            row_star = meta_star["row"]
+            pe_star_ord = date.fromisoformat(str(row_star["period_end"])[:10]).toordinal()
+
+            b_star_pp, r_star_lag4_usd = _prior_baseline_b_at_quarter_close(cik_star, pe_star_ord)
+            source_sha = str(rel_star.get("ex99_sha256")) if (rel_star and rel_star.get("ex99_sha256")) else None
+
+            # NEVER REPLACE AFTER SEEING RESULTS: if j* failed extraction or lacks prior baseline b, record failure!
+            if not rec_star.valid or rec_star.yoy_growth_pp is None:
+                _log_drop(
+                    "06_primary_peer_trigger_and_extraction",
+                    f"primary_source_extraction_failed:{rec_star.quarantine_reason or 'invalid'}",
+                    primary_source_cik=cik_star,
+                    primary_source_ticker=str(row_star["ticker"]),
+                    primary_source_8k_accession=ev_star.eight_k_accession,
+                    source_ex99_sha256=source_sha,
+                )
+                continue
+            if b_star_pp is None or r_star_lag4_usd is None or r_star_lag4_usd <= 0:
+                _log_drop(
+                    "06_primary_peer_trigger_and_extraction",
+                    "primary_source_missing_prior_baseline_b",
+                    primary_source_cik=cik_star,
+                    primary_source_ticker=str(row_star["ticker"]),
+                    primary_source_8k_accession=ev_star.eight_k_accession,
+                    source_ex99_sha256=source_sha,
+                )
+                continue
+
+            total_bdays = cfg.clock.forecast_cutoff_business_days_after_first_peer + max(extra_lead_business_days, 0)
+            tau_et = compute_forecast_cutoff_from_peer_et(
+                ev_star,
+                business_days_after=total_bdays,
+                dissemination_cutoff_hour=cfg.clock.edgar_dissemination_cutoff_hour_et,
+                dissemination_cutoff_minute=cfg.clock.edgar_dissemination_cutoff_minute_et,
+            )
+
+            # Target silence check: target's earliest reveal across ALL items/wires/prelims MUST be strictly > tau_et!
+            if rev_i.earliest_reveal_et <= tau_et:
+                _log_drop(
+                    "07_target_silence_at_forecast_cutoff",
+                    "target_already_disclosed_by_cutoff",
+                    primary_source_cik=cik_star,
+                    primary_source_ticker=str(row_star["ticker"]),
+                    primary_source_8k_accession=ev_star.eight_k_accession,
+                    source_ex99_sha256=source_sha,
+                    forecast_cutoff_et=tau_et.isoformat(),
+                    target_earliest_reveal_et=rev_i.earliest_reveal_et.isoformat(),
+                )
+                continue
+
+            days_until_target = round((rev_i.earliest_reveal_et - tau_et).total_seconds() / 86400.0, 3)
+            if days_until_target > cfg.clock.max_peer_lead_days:
+                _log_drop(
+                    "07_target_silence_at_forecast_cutoff",
+                    f"excessive_target_lag_{days_until_target:.1f}d",
+                    primary_source_cik=cik_star,
+                    primary_source_ticker=str(row_star["ticker"]),
+                    primary_source_8k_accession=ev_star.eight_k_accession,
+                    source_ex99_sha256=source_sha,
+                    forecast_cutoff_et=tau_et.isoformat(),
+                    target_earliest_reveal_et=rev_i.earliest_reveal_et.isoformat(),
+                )
+                continue
+
+            g_star_pp = float(rec_star.yoy_growth_pp)
+            s_star_pp = round(g_star_pp - b_star_pp, 4)
+
+            # Count other known early industry reports in the same 2-digit SIC available by tau_et
+            other_sic2_surprises: list[float] = []
+            for cik_k in ciks_by_sic2.get(sic2_i, ()):
+                if cik_k in {cik_i, cik_star}:
+                    continue
+                ords_k = pe_ords_by_cik.get(cik_k)
+                if not ords_k:
+                    continue
+                k_lo = bisect_left(ords_k, pe_i_ord - strict_max_d)
+                k_hi = bisect_right(ords_k, pe_i_ord + strict_max_d)
+                if k_lo >= k_hi:
+                    continue
+                best_k_row = min(
+                    (by_cik[cik_k][idx_k] for idx_k in range(k_lo, k_hi)),
+                    key=lambda rk: abs(pe_i_ord - date.fromisoformat(str(rk["period_end"])[:10]).toordinal()),
+                )
+                meta_k = event_meta[(cik_k, str(best_k_row["period_end"])[:10])]
+                ev_k: EarningsReleaseTimestamps = meta_k["ts"]
+                rec_k = meta_k["reconciliation"]
+                if ev_k.eight_k_accession is None or not rec_k.valid or rec_k.yoy_growth_pp is None:
+                    continue
+                try:
+                    d_avail_k = compute_peer_dissemination_date_et(
+                        ev_k,
+                        dissemination_cutoff_hour=cfg.clock.edgar_dissemination_cutoff_hour_et,
+                        dissemination_cutoff_minute=cfg.clock.edgar_dissemination_cutoff_minute_et,
+                    )
+                except ValueError:
+                    continue
+                if end_of_day_et(d_avail_k) > tau_et:
+                    continue
+                pe_k_ord = date.fromisoformat(str(best_k_row["period_end"])[:10]).toordinal()
+                b_k, _ = _prior_baseline_b_at_quarter_close(cik_k, pe_k_ord)
+                if b_k is not None:
+                    other_sic2_surprises.append(float(rec_k.yoy_growth_pp) - b_k)
+
+            other_sic2_cnt = len(other_sic2_surprises)
+            other_sic2_med_s = statistics.median(other_sic2_surprises) if other_sic2_surprises else 0.0
+
+            org_wedge = 0.0
+            has_org_wedge = 0
+            if rel_star and not _is_nan_or_none(rel_star.get("organic_or_cc_growth_pp")):
+                org_wedge = float(rel_star["organic_or_cc_growth_pp"]) - g_star_pp
+                if abs(org_wedge) <= 40.0:
+                    has_org_wedge = 1
+                else:
+                    org_wedge = 0.0
+
+            target_idx = len(target_rows)
+            row_id = f"{cik_i}_{pe_i_str}_{clock_tag}"
+            peer_avail_dt = end_of_day_et(d_avail_star)
+            age_days = max(0.0, (tau_et - peer_avail_dt).total_seconds() / 86400.0)
+
+            primary_edge = {
+                "row_id": row_id,
+                "target_idx": target_idx,
+                "is_primary_source": 1,
+                "peer_rank": edge_star.rank,
+                "peer_cik": cik_star,
+                "peer_ticker": str(row_star["ticker"]),
+                "peer_period_end": str(row_star["period_end"])[:10],
+                "peer_8k_accession": str(ev_star.eight_k_accession),
+                "peer_ex99_sha256": source_sha,
+                "alignment_cohort": "strict_aligned",
+                "peer_available_et": peer_avail_dt.isoformat(),
+                "age_at_tau_days": round(age_days, 3),
+                "lead_calendar_days": days_until_target,
+                "raw_cosine": edge_star.raw_cosine,
+                "w_tnic": edge_star.normalized_weight,
+                "shared_top_terms": ",".join(edge_star.shared_top_terms),
+                "is_sic3": 1.0 if (sic_by_cik.get(cik_star, 0) // 10) == sic3_i else 0.0,
+                "peer_prior_b_pp": round(b_star_pp, 4),
+                "peer_as_announced_yoy_pp": round(g_star_pp, 4),
+                "peer_surprise_s_pp": s_star_pp,
+                "peer_log_prior_year_rev": round(math.log(max(r_star_lag4_usd, 1.0)), 4),
+                "growth_surprise_sign_mismatch": int(
+                    (g_star_pp > 0 and s_star_pp < 0) or (g_star_pp < 0 and s_star_pp > 0)
+                ),
+                "commentary_basis_differs_from_gaap": int(
+                    bool(rel_star.get("commentary_basis_differs_from_gaap", False)) if rel_star else False
+                ),
+                "has_organic_wedge": has_org_wedge,
+                "organic_minus_gaap_wedge_pp": round(org_wedge, 4),
+            }
+            peer_edges.append(primary_edge)
+
+            target_rows.append(
+                {
+                    "row_id": row_id,
+                    "target_idx": target_idx,
+                    "cik": cik_i,
+                    "ticker": tkr_i,
+                    "sector": sec_i,
+                    "sic": sic_i,
+                    "sic2": sic2_i,
+                    "sic3": sic3_i,
+                    "calendar_quarter": cal_q,
+                    "tau_month": tau_et.strftime("%Y-%m"),
+                    "split_name": split_i,
+                    "period_end": pe_i_str,
+                    "fiscal_quarter_hint": str(u["fiscal_quarter_hint"]),
+                    "graph_as_of_date": g_cutoff_iso,
+                    "tnic_total_rivals": t_stats.total_rivals,
+                    "tnic_hhi": t_stats.tnic_hhi,
+                    "tnic_top_k_sim_sum": t_stats.top_k_excess_sim_sum,
+                    "latest_10k_accession_pit": u.get("latest_10k_accession_pit"),
+                    "clock_mode": clock_mode,
+                    "forecast_tau_et": tau_et.isoformat(),
+                    "target_earliest_reveal_et": rev_i.earliest_reveal_et.isoformat(),
+                    "days_since_quarter_close": (tau_et.date() - pe_i).days,
+                    "actual_days_until_target_reports": days_until_target,
+                    "tau_offset_days": None,
+                    "y_target_pp": y_target_val,
+                    "b_target_pp": b_target_pp,
+                    "r_target_revision_pp": r_target_revision_pp,
+                    "is_recast_denominator": int(rec_i.is_recast_denominator),
+                    "recast_wedge_pp": rec_i.recast_wedge_pp or 0.0,
+                    "y_lag1_pp": y_lag1,
+                    "y_lag2_pp": y_lag2,
+                    "y_lag3_pp": y_lag3,
+                    "y_lag4_pp": y_lag4,
+                    "qoq_accel_pp": qoq_accel,
+                    "sigma_i_pp": round(sigma_i, 4),
+                    "log_prior_year_rev": round(math.log(max(r_lag4_usd, 1.0)), 4),
+                    "log_ttm_rev": round(math.log(max(float(u["trailing_4q_revenue_usd_pit"]), 1.0)), 4),
+                    "prior_sic3_median_pp": round(prior_sic3_median, 4),
+                    "has_prior_guidance": has_guidance,
+                    "prior_guidance_yoy_pp": round(guidance_implied_yoy_pp, 4),
+                    "prior_guidance_width_pp": round(guidance_width_pp, 4),
+                    "primary_source_cik": cik_star,
+                    "primary_source_ticker": str(row_star["ticker"]),
+                    "primary_source_8k_accession": str(ev_star.eight_k_accession),
+                    "primary_source_ex99_sha256": source_sha,
+                    "primary_source_rank": edge_star.rank,
+                    "primary_source_cosine": edge_star.raw_cosine,
+                    "primary_source_b_pp": round(b_star_pp, 4),
+                    "primary_source_yoy_pp": round(g_star_pp, 4),
+                    "primary_source_surprise_pp": s_star_pp,
+                    "primary_source_log_prior_rev": round(math.log(max(r_star_lag4_usd, 1.0)), 4),
+                    "primary_source_sign_mismatch": primary_edge["growth_surprise_sign_mismatch"],
+                    "primary_source_basis_differs": primary_edge["commentary_basis_differs_from_gaap"],
+                    "other_early_sic2_count": other_sic2_cnt,
+                    "other_early_sic2_median_surprise_pp": round(other_sic2_med_s, 4),
+                    "num_announced_tnic_peers": 1,
+                    "num_announced_sic3_peers": int(primary_edge["is_sic3"] > 0),
+                    "num_strict_aligned_peers": 1,
+                    "num_staggered_peers": 0,
+                }
+            )
+            attrition_rows.append(
+                CandidateAttritionRow(
+                    target_cik=cik_i,
+                    ticker=tkr_i,
+                    sic=sic_i,
+                    sic2=sic2_i,
+                    sector=sec_i,
+                    calendar_quarter=cal_q,
+                    period_end=pe_i_str,
+                    split_name=split_i,
+                    eligible=True,
+                    exclusion_stage="99_eligible_scored",
+                    exclusion_reason="eligible",
+                    primary_source_cik=cik_star,
+                    primary_source_ticker=str(row_star["ticker"]),
+                    primary_source_8k_accession=str(ev_star.eight_k_accession),
+                    source_ex99_sha256=source_sha,
+                    target_8k_accession=ev_i.eight_k_accession,
+                    target_ex99_sha256=str(rel_i.get("ex99_sha256")) if (rel_i and rel_i.get("ex99_sha256")) else None,
+                    forecast_cutoff_et=tau_et.isoformat(),
+                    target_earliest_reveal_et=rev_i.earliest_reveal_et.isoformat(),
+                    target_silence_verified=True,
+                    is_recast_denominator=rec_i.is_recast_denominator,
+                    days_until_target_report=days_until_target,
+                ).to_dict()
+            )
+            continue
+
+        # =====================================================================
+        # BRANCH B: EVENT-TIME & LEGACY MULTI-PEER CLOCKS (`pre_target_3d` / `first_peer_plus_1d`)
+        # =====================================================================
+        tnic_edges_map = {
+            e.peer_cik: e for e in tnic_snap.peers_by_target.get(cik_i, ())
         }
-        cand_peer_ciks = (set(tnic_edges.keys()) | set(ciks_by_sic3.get(sic3_i, ()))) - {cik_i}
+        cand_peer_ciks = (set(tnic_edges_map.keys()) | set(ciks_by_sic3.get(sic3_i, ()))) - {cik_i}
 
         min_peer_pe_ord = pe_i_ord - max_lookback_pe_days
         max_peer_pe_ord = pe_i_ord + strict_max_d
 
-        cand_peers: list[tuple[dict[str, Any], float, float]] = []
+        cand_peers: list[tuple[dict[str, Any], float, float, float]] = []
         for cik_j in sorted(cand_peer_ciks):
             ords_j = pe_ords_by_cik.get(cik_j)
             if not ords_j:
@@ -415,36 +934,31 @@ def assemble_point_in_time_panel_tables(
             j_hi = bisect_right(ords_j, max_peer_pe_ord)
             if j_lo >= j_hi:
                 continue
-            # Select closest period_end if >1 stub existed in window
             best_j_row = min(
                 (by_cik[cik_j][idx_j] for idx_j in range(j_lo, j_hi)),
                 key=lambda rj: abs(pe_i_ord - date.fromisoformat(str(rj["period_end"])[:10]).toordinal()),
             )
-            w_tnic = tnic_edges.get(cik_j, 0.0)
+            ed_obj = tnic_edges_map.get(cik_j)
+            w_tnic = ed_obj.normalized_weight if ed_obj else 0.0
+            raw_cos = ed_obj.raw_cosine if ed_obj else 0.0
             is_sic3 = 1.0 if (sic_by_cik.get(cik_j, 0) // 10) == sic3_i else 0.0
             if w_tnic > 0.0 or is_sic3 > 0.0:
-                cand_peers.append((best_j_row, w_tnic, is_sic3))
+                cand_peers.append((best_j_row, w_tnic, is_sic3, raw_cos))
 
-        # 3. Determine canonical decision freeze clock tau_et (strictly < rev_i.earliest_reveal_et!)
         eff_safety_buffer_days = cfg.clock.target_safety_buffer_days
         if clock_mode == "pre_target_3d":
             if tau_offset_days >= 0:
                 raise ValueError(f"tau_offset_days must be < 0; got {tau_offset_days}")
             tau_date = rev_i.earliest_reveal_et.date() + timedelta(days=tau_offset_days)
             tau_et = end_of_day_et(tau_date)
-            # When probing tau_offset_days == -1 (end of calendar day D-1 before reveal day D),
-            # tau_et is already < target_earliest_reveal_et; relax full-day buffer to 0d for that grid point.
             if abs(tau_offset_days) <= cfg.clock.target_safety_buffer_days:
                 eff_safety_buffer_days = 0
         else:
-            # first_peer_plus_1d: earliest TNIC peer that genuinely reported ahead of Target i's safety window!
             valid_trigger_taus: list[datetime] = []
-            for cand_u, w_tnic, _ in cand_peers:
+            for cand_u, w_tnic, _, _ in cand_peers:
                 if w_tnic <= 0.0:
                     continue
-                ev_j: EarningsReleaseTimestamps = event_meta[
-                    (str(cand_u["cik"]), str(cand_u["period_end"])[:10])
-                ]["ts"]
+                ev_j = event_meta[(str(cand_u["cik"]), str(cand_u["period_end"])[:10])]["ts"]
                 if ev_j.eight_k_acceptance_et is None:
                     continue
                 cand_tau = end_of_day_et(ev_j.eight_k_acceptance_et.date() + timedelta(days=1))
@@ -464,8 +978,6 @@ def assemble_point_in_time_panel_tables(
             if valid_trigger_taus:
                 tau_et = min(valid_trigger_taus)
             else:
-                # Target i is the first reporter in its product cluster: keep row at pre-reveal baseline clock
-                # so its out-of-sample M1 forecast populates m1_lookup for later followers!
                 fallback_d = rev_i.earliest_reveal_et.date() - timedelta(
                     days=max(eff_safety_buffer_days + 1, 2)
                 )
@@ -475,13 +987,12 @@ def assemble_point_in_time_panel_tables(
             f"Clock leak: tau_et={tau_et} >= target_reveal={rev_i.earliest_reveal_et}"
         )
 
-        # 4. Filter peers strictly available at tau_et via evaluate_peer_target_clock
         target_idx = len(target_rows)
         row_id = f"{cik_i}_{pe_i_str}_{clock_tag}"
         tau_date_ord = tau_et.date().toordinal()
 
         row_edges: list[dict[str, Any]] = []
-        for cand_u, w_tnic, is_sic3 in cand_peers:
+        for cand_u, w_tnic, is_sic3, raw_cos in cand_peers:
             cik_j = str(cand_u["cik"])
             pe_j_str = str(cand_u["period_end"])[:10]
             meta_j = event_meta[(cik_j, pe_j_str)]
@@ -503,14 +1014,10 @@ def assemble_point_in_time_panel_tables(
             if not chk.eligible:
                 continue
 
-            # Strictly as-announced peer YoY revenue growth known at tau_et
             peer_yoy: float | None = None
-            if rel_j and rel_j.get("ex99_table_yoy_pp") is not None and not (
-                isinstance(rel_j.get("ex99_table_yoy_pp"), float)
-                and math.isnan(rel_j["ex99_table_yoy_pp"])
-            ):
+            if rel_j and not _is_nan_or_none(rel_j.get("ex99_table_yoy_pp")):
                 peer_yoy = float(rel_j["ex99_table_yoy_pp"])
-            elif rel_j and rel_j.get("ex99_table_revenue_usd") is not None:
+            elif rel_j and not _is_nan_or_none(rel_j.get("ex99_table_revenue_usd")):
                 cur_tbl_usd = float(rel_j["ex99_table_revenue_usd"])
                 pe_j_ord = date.fromisoformat(pe_j_str).toordinal()
                 prior_j_rows = [
@@ -523,18 +1030,19 @@ def assemble_point_in_time_panel_tables(
                     if 0.2 <= cur_tbl_usd / r_j_lag4 <= 5.0:
                         peer_yoy = 100.0 * (cur_tbl_usd - r_j_lag4) / r_j_lag4
             if peer_yoy is None and ev_j.ten_qk_acceptance_et is not None and ev_j.ten_qk_acceptance_et <= tau_et:
-                if cand_u.get("xbrl_yoy_growth_pp") is not None:
+                if not _is_nan_or_none(cand_u.get("xbrl_yoy_growth_pp")):
                     peer_yoy = float(cand_u["xbrl_yoy_growth_pp"])
 
             if peer_yoy is None or math.isnan(peer_yoy):
                 continue
 
+            pe_j_ord = date.fromisoformat(pe_j_str).toordinal()
+            b_j_pp, r_j_lag4_usd = _prior_baseline_b_at_quarter_close(cik_j, pe_j_ord)
+            s_j_pp = round(peer_yoy - b_j_pp, 4) if b_j_pp is not None else 0.0
+
             org_wedge = 0.0
             has_org_wedge = 0
-            if rel_j and rel_j.get("organic_or_cc_growth_pp") is not None and not (
-                isinstance(rel_j.get("organic_or_cc_growth_pp"), float)
-                and math.isnan(rel_j["organic_or_cc_growth_pp"])
-            ):
+            if rel_j and not _is_nan_or_none(rel_j.get("organic_or_cc_growth_pp")):
                 org_wedge = float(rel_j["organic_or_cc_growth_pp"]) - peer_yoy
                 if abs(org_wedge) <= 40.0:
                     has_org_wedge = 1
@@ -554,28 +1062,36 @@ def assemble_point_in_time_panel_tables(
                     "peer_available_et": chk.peer_available_et.isoformat() if chk.peer_available_et else "",
                     "age_at_tau_days": round(age_days, 3),
                     "lead_calendar_days": chk.lead_calendar_days,
+                    "raw_cosine": round(raw_cos, 6),
                     "w_tnic": round(w_tnic, 6),
                     "is_sic3": is_sic3,
+                    "peer_prior_b_pp": round(b_j_pp, 4) if b_j_pp is not None else None,
                     "peer_as_announced_yoy_pp": round(peer_yoy, 4),
+                    "peer_surprise_s_pp": s_j_pp,
+                    "peer_log_prior_year_rev": round(math.log(max(r_j_lag4_usd or 1.0, 1.0)), 4),
                     "has_organic_wedge": has_org_wedge,
                     "organic_minus_gaap_wedge_pp": round(org_wedge, 4),
                 }
             )
 
         peer_edges.extend(row_edges)
+        tnic_row_edges = [e for e in row_edges if float(e["w_tnic"]) > 0.0]
+        tnic_row_edges.sort(key=lambda e: (str(e["peer_available_et"]), -float(e["raw_cosine"]), str(e["peer_cik"])))
+        p_first = tnic_row_edges[0] if tnic_row_edges else None
+
         target_rows.append(
             {
                 "row_id": row_id,
                 "target_idx": target_idx,
                 "cik": cik_i,
-                "ticker": str(u["ticker"]),
-                "sector": str(u["sector"]),
-                "sic": int(u["sic"]),
-                "sic2": int(u["sic"]) // 100,
+                "ticker": tkr_i,
+                "sector": sec_i,
+                "sic": sic_i,
+                "sic2": sic2_i,
                 "sic3": sic3_i,
-                "calendar_quarter": str(u["calendar_quarter"]),
+                "calendar_quarter": cal_q,
                 "tau_month": tau_et.strftime("%Y-%m"),
-                "split_name": str(u["split_name"]),
+                "split_name": split_i,
                 "period_end": pe_i_str,
                 "fiscal_quarter_hint": str(u["fiscal_quarter_hint"]),
                 "graph_as_of_date": g_cutoff_iso,
@@ -586,19 +1102,35 @@ def assemble_point_in_time_panel_tables(
                 "clock_mode": clock_mode,
                 "forecast_tau_et": tau_et.isoformat(),
                 "target_earliest_reveal_et": rev_i.earliest_reveal_et.isoformat(),
+                "days_since_quarter_close": (tau_et.date() - pe_i).days,
                 "tau_offset_days": tau_offset_days if clock_mode == "pre_target_3d" else None,
-                "y_target_pp": float(y_target),
+                "y_target_pp": y_target_val,
+                "b_target_pp": b_target_pp,
+                "r_target_revision_pp": r_target_revision_pp,
+                "is_recast_denominator": int(rec_i.is_recast_denominator),
+                "recast_wedge_pp": rec_i.recast_wedge_pp or 0.0,
                 "y_lag1_pp": y_lag1,
                 "y_lag2_pp": y_lag2,
                 "y_lag3_pp": y_lag3,
                 "y_lag4_pp": y_lag4,
                 "qoq_accel_pp": qoq_accel,
                 "sigma_i_pp": round(sigma_i, 4),
+                "log_prior_year_rev": round(math.log(max(r_lag4_usd, 1.0)), 4),
                 "log_ttm_rev": round(math.log(max(float(u["trailing_4q_revenue_usd_pit"]), 1.0)), 4),
                 "prior_sic3_median_pp": round(prior_sic3_median, 4),
                 "has_prior_guidance": has_guidance,
                 "prior_guidance_yoy_pp": round(guidance_implied_yoy_pp, 4),
                 "prior_guidance_width_pp": round(guidance_width_pp, 4),
+                "primary_source_cik": p_first["peer_cik"] if p_first else None,
+                "primary_source_ticker": p_first["peer_ticker"] if p_first else None,
+                "primary_source_8k_accession": p_first["peer_8k_accession"] if p_first else None,
+                "primary_source_cosine": p_first["raw_cosine"] if p_first else 0.0,
+                "primary_source_b_pp": p_first["peer_prior_b_pp"] if (p_first and p_first["peer_prior_b_pp"] is not None) else 0.0,
+                "primary_source_yoy_pp": p_first["peer_as_announced_yoy_pp"] if p_first else 0.0,
+                "primary_source_surprise_pp": p_first["peer_surprise_s_pp"] if p_first else 0.0,
+                "primary_source_log_prior_rev": p_first["peer_log_prior_year_rev"] if p_first else 0.0,
+                "other_early_sic2_count": max(0, len(row_edges) - (1 if p_first else 0)),
+                "other_early_sic2_median_surprise_pp": 0.0,
                 "num_announced_tnic_peers": sum(1 for p in row_edges if p["w_tnic"] > 0),
                 "num_announced_sic3_peers": sum(1 for p in row_edges if p["is_sic3"] > 0),
                 "num_strict_aligned_peers": sum(
@@ -609,11 +1141,36 @@ def assemble_point_in_time_panel_tables(
                 ),
             }
         )
+        attrition_rows.append(
+            CandidateAttritionRow(
+                target_cik=cik_i,
+                ticker=tkr_i,
+                sic=sic_i,
+                sic2=sic2_i,
+                sector=sec_i,
+                calendar_quarter=cal_q,
+                period_end=pe_i_str,
+                split_name=split_i,
+                eligible=True,
+                exclusion_stage="99_eligible_scored",
+                exclusion_reason="eligible",
+                primary_source_cik=p_first["peer_cik"] if p_first else None,
+                primary_source_ticker=p_first["peer_ticker"] if p_first else None,
+                primary_source_8k_accession=p_first["peer_8k_accession"] if p_first else None,
+                target_8k_accession=ev_i.eight_k_accession,
+                forecast_cutoff_et=tau_et.isoformat(),
+                target_earliest_reveal_et=rev_i.earliest_reveal_et.isoformat(),
+                target_silence_verified=True,
+                is_recast_denominator=rec_i.is_recast_denominator,
+            ).to_dict()
+        )
 
+    cohort_flow = summarize_cohort_flow_table(attrition_rows)
     graph_diagnostics = {
         "clock_mode": clock_mode,
         "tau_offset_days": tau_offset_days if clock_mode == "pre_target_3d" else None,
-        "allow_staggered_bellwethers": allow_staggered_bellwethers,
+        "extra_lead_business_days": extra_lead_business_days,
+        "allow_staggered_bellwethers": eff_allow_staggered,
         "monthly_graph_snapshots_total": len(graphs),
         "distinct_10k_fingerprints_built": sum(
             1 for s in graphs.values() if not s.backend_used.startswith("reused_")
@@ -626,15 +1183,18 @@ def assemble_point_in_time_panel_tables(
         "staggered_bellwether_edges_count": sum(
             1 for e in peer_edges if e["alignment_cohort"] == "staggered_bellwether"
         ),
+        "cohort_flow_summary": cohort_flow,
     }
 
     return AssembledPanel(
         clock_mode=clock_mode,
         tau_offset_days=tau_offset_days if clock_mode == "pre_target_3d" else None,
-        allow_staggered_bellwethers=allow_staggered_bellwethers,
+        allow_staggered_bellwethers=eff_allow_staggered,
         target_rows=target_rows,
         peer_edges=peer_edges,
         graph_diagnostics=graph_diagnostics,
+        attrition_ledger=attrition_rows,
+        cohort_flow_summary=cohort_flow,
     )
 
 
@@ -643,16 +1203,26 @@ def assemble_both_canonical_clocks(
     release_rows: list[dict[str, Any]],
     item1_rows: list[dict[str, Any]],
     cfg: ProtocolConfig,
-    allow_staggered_bellwethers: bool = True,
+    allow_staggered_bellwethers: bool | None = None,
     graph_cache: dict[str, PointInTimeGraphSnapshot] | None = None,
 ) -> dict[str, AssembledPanel]:
-    """Assemble both `pre_target_3d` and `first_peer_plus_1d` panels sharing one monthly 10-K graph cache."""
+    """Assemble V2 primary (`first_peer_plus_1bd`), `pre_target_3d`, and `first_peer_plus_1d` panels."""
     shared_graphs = (
         graph_cache
         if graph_cache is not None
         else precompute_monthly_pit_graphs(universe_rows, item1_rows, cfg)
     )
+    eff_stag = True if allow_staggered_bellwethers is None else allow_staggered_bellwethers
     return {
+        "first_peer_plus_1bd": assemble_point_in_time_panel_tables(
+            universe_rows=universe_rows,
+            release_rows=release_rows,
+            item1_rows=item1_rows,
+            cfg=cfg,
+            clock_mode="first_peer_plus_1bd",
+            allow_staggered_bellwethers=False,
+            graph_cache=shared_graphs,
+        ),
         "pre_target_3d": assemble_point_in_time_panel_tables(
             universe_rows=universe_rows,
             release_rows=release_rows,
@@ -660,7 +1230,7 @@ def assemble_both_canonical_clocks(
             cfg=cfg,
             clock_mode="pre_target_3d",
             tau_offset_days=-3,
-            allow_staggered_bellwethers=allow_staggered_bellwethers,
+            allow_staggered_bellwethers=eff_stag,
             graph_cache=shared_graphs,
         ),
         "first_peer_plus_1d": assemble_point_in_time_panel_tables(
@@ -669,7 +1239,7 @@ def assemble_both_canonical_clocks(
             item1_rows=item1_rows,
             cfg=cfg,
             clock_mode="first_peer_plus_1d",
-            allow_staggered_bellwethers=allow_staggered_bellwethers,
+            allow_staggered_bellwethers=eff_stag,
             graph_cache=shared_graphs,
         ),
     }
@@ -680,9 +1250,10 @@ def assemble_point_in_time_panel(
     release_rows: list[dict[str, Any]],
     item1_rows: list[dict[str, Any]],
     cfg: ProtocolConfig,
-    clock_mode: str = "pre_target_3d",  # "pre_target_3d" | "first_peer_plus_1d"
+    clock_mode: str = "pre_target_3d",
     tau_offset_days: int = -3,
-    allow_staggered_bellwethers: bool = True,
+    allow_staggered_bellwethers: bool | None = None,
+    extra_lead_business_days: int = 0,
     graph_cache: dict[str, PointInTimeGraphSnapshot] | None = None,
 ) -> list[dict[str, Any]]:
     """Pure-Python point-in-time panel assembler returning lightweight scalar row views."""
@@ -694,6 +1265,7 @@ def assemble_point_in_time_panel(
         clock_mode=clock_mode,
         tau_offset_days=tau_offset_days,
         allow_staggered_bellwethers=allow_staggered_bellwethers,
+        extra_lead_business_days=extra_lead_business_days,
         graph_cache=graph_cache,
     )
     return rehydrate_panel_rows_from_tables(panel.target_rows, panel.peer_edges)

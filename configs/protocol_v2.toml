@@ -1,0 +1,145 @@
+# Pre-Registered Experimental Protocol v2.0
+# Project 01: Learning to Read Across Firms — Directional Information Transfer from Corporate Earnings Disclosures
+
+[meta]
+protocol_id = "earnings_readthrough_v2"
+frozen_date = "2026-12-21"
+primary_outcome = "first_release_3m_consolidated_gaap_revenue_yoy_pp"
+primary_comparison = "G_vs_A_paired_quarter_equal_mae"
+secondary_comparison = "G_vs_N_paired_quarter_equal_mae"
+min_economically_meaningful_mae_reduction_pp = 0.10
+
+[storage]
+local_cache_dir = "data/cache/edgar_phase0"
+max_local_cache_mb = 45.0
+sec_rate_limit_req_per_sec = 8.0
+colab_scratch_dir = "/content/work/earnings_readthrough"
+colab_drive_dir = "/content/drive/MyDrive/earnings_readthrough"
+checkpoint_every_n_filings = 500
+default_start_year = 2011
+
+[universe]
+# Options: "industrial_sic35_38_primary" | "core_5_sectors" | "full_us_operating"
+mode = "industrial_sic35_38_primary"
+primary_sic2_groups = [35, 36, 37, 38]
+require_calendar_fiscal_year_end = true
+exclude_foreign_private_issuers = true
+deduplicate_corporate_families = true
+currency = "USD"
+min_trailing_4q_revenue_usd = 10_000_000
+exclude_sic_ranges = [
+    [4900, 4999], # Regulated utilities
+    [6000, 6999], # Financials, banks, insurance, REITs, SPACs (6770)
+    [9000, 9999], # Public administration / non-classifiable
+]
+retain_delisted_and_acquired = true
+
+# Preserved secondary generalization profile ("core_5_sectors")
+[universe.core_sectors]
+semis_hardware = [3570, 3571, 3572, 3575, 3576, 3577, 3661, 3663, 3669, 3670, 3672, 3674, 3678, 3679, 3825]
+enterprise_software = [7370, 7371, 7372, 7373, 7374]
+airlines_transport = [4011, 4210, 4213, 4512, 4513, 4731]
+retail_consumer = [5200, 5211, 5311, 5331, 5399, 5411, 5600, 5621, 5651, 5700, 5731, 5812, 5912, 5940, 5961]
+medtech_industrials = [3510, 3523, 3531, 3559, 3560, 3841, 3842, 3843, 3844, 3845]
+
+[clock]
+primary_clock_mode = "first_peer_plus_1bd"
+peer_availability_rule = "max_release_acceptance_filing_edgar_bday"
+edgar_dissemination_cutoff_hour_et = 17
+edgar_dissemination_cutoff_minute_et = 30
+forecast_cutoff_business_days_after_first_peer = 1
+target_unannounced_rule = "strictly_after_forecast_cutoff_all_items"
+target_safety_buffer_days = 0
+strict_period_end_alignment_max_days = 7
+staggered_bellwether_period_diff_days = [20, 45]
+allow_staggered_bellwethers_in_primary = false
+min_peer_lead_days = 1
+max_peer_lead_days = 60
+
+[graph]
+max_10k_age_days = 548
+ngram_max = 2
+anonymize_names_and_tickers = true
+peer_sic_scope = "same_sic2" # Options: "same_sic2" | "unconstrained_tnic"
+top_k_peers = 5
+
+[xbrl]
+revenue_concepts_priority = [
+    "RevenueFromContractWithCustomerExcludingAssessedTax",
+    "RevenueFromContractWithCustomerIncludingAssessedTax",
+    "Revenues",
+    "SalesRevenueNet",
+    "SalesRevenueGoodsNet",
+    "OperatingRevenues",
+    "SalesRevenueServicesNet",
+]
+q_standalone_duration_days = [75, 105]
+q_retail_16wk_duration_days = [106, 118]
+q3_ytd_duration_days = [255, 290]
+fy_duration_days = [350, 380]
+use_sec_frame_tag = false
+selection_rule = "argmin_filed_date"
+reconciliation_max_dollar_diff_pct = 0.50
+reconciliation_max_yoy_diff_pp = 0.25
+recast_flag_threshold_pct = 1.00
+require_q4_standalone_3m_table = true
+
+[splits]
+# Disjoint-issuer pre-2022 NLP annotation & audit splits (Track A)
+nlp_train = ["2013-01-01", "2016-12-31"]
+nlp_threshold_dev = ["2017-01-01", "2017-12-31"]
+nlp_blind_audit = ["2018-01-01", "2019-12-31"]
+# Forecasting estimation, tuning, 16-quarter sealed evaluation, and reserved replication
+train = ["2016-01-01", "2019-12-31"]
+validation = ["2020-01-01", "2021-12-31"]
+historical_test = ["2022-01-01", "2025-12-31"]
+prospective_post_cutoff_holdout = ["2026-01-01", "2026-12-31"]
+track_b_post_cutoff = ["2025-01-01", "2026-12-31"]
+
+[models]
+top_k_peers = 5
+surprise_volatility_floor_pp = 1.0
+huber_delta = 5.0
+use_fixed_huber_delta_pp = true
+winsorize_quantiles = [0.01, 0.99]
+common_ridge_grid = [0.001, 0.01, 0.1, 1.0]
+decay_half_life_days = 14.0
+primary_track_a_encoder = "yiyanghkust/finbert-pretrain"
+primary_track_a_encoder_revision = "5b0dae1"
+secondary_track_a_chronobert = "manelalab/chrono-bert-v1-20201231"
+chronobert_repo_template = "manelalab/chrono-bert-v1-{prev_year}1231"
+chronobert_max_length = 2048
+frozen_teacher_model = "Qwen/Qwen2.5-32B-Instruct-AWQ"
+frozen_teacher_fallback_model = "Qwen/Qwen2.5-14B-Instruct"
+frozen_teacher_release_cutoff = "2024-09-17"
+vllm_max_model_len = 8192
+vllm_gpu_memory_utilization = 0.88
+
+[qc_gates]
+min_filing_audit_accuracy = 0.98
+min_peer_rivalry_valid_pairs = 45
+peer_rivalry_sample_size = 60
+min_blind_audit_true_positives = 20
+min_blind_audit_precision = 0.75
+min_targets_per_quarter = 30
+min_unique_sources_per_quarter = 10
+min_quarter_coverage_fraction = 0.75
+min_positive_estimation_sources_per_driver = 50
+
+[deacs_schema]
+channels = [
+    "c1_shared_end_market_demand",
+    "c2_industry_pricing_capacity",
+    "c3_competitive_share_shift",
+    "c4_supply_chain_input_shock",
+    "c5_idiosyncratic_operational",
+    "c6_inorganic_accounting_wedge",
+    "c7_forward_run_rate_inflection",
+]
+core_v2_labels = [
+    "D_shared_demand",
+    "C_competition",
+    "F_firm_specific",
+]
+require_verbatim_evidence_span = true
+enable_entity_and_numeric_neutering = true

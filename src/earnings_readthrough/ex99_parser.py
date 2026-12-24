@@ -110,19 +110,43 @@ def _is_accounting_grid_table(rows: list[list[str]]) -> bool:
     return numeric_grid_rows >= 3 or (numeric_grid_rows >= 2 and total_numeric_cells >= 6)
 
 
-def _trim_safe_harbor_boilerplate(text: str, min_offset: int = 1500) -> str:
-    """Trim trailing PSLRA Forward-Looking Statements / Safe Harbor legal boilerplate when safe."""
+def _trim_safe_harbor_boilerplate(text: str, min_offset: int = 800) -> str:
+    """Trim trailing PSLRA Forward-Looking Statements / Safe Harbor legal boilerplate when safe.
+
+    Handles standard headers as well as prefix variants such as Texas Instruments'
+    'Notice regarding forward-looking statements' and 'Information regarding forward-looking statements'.
+    """
     pattern = re.compile(
-        r"\n\s*(?:FORWARD[- ]LOOKING\s+STATEMENTS|Forward[- ]Looking\s+Statements|"
-        r"SAFE\s+HARBOR\s+STATEMENT|Safe\s+Harbor\s+Statement|"
-        r"CAUTIONARY\s+(?:NOTE|STATEMENT)\s+REGARDING\s+FORWARD[- ]LOOKING)\b"
+        r"(?:^|\n)\s*(?:(?:NOTICE|INFORMATION|SPECIAL\s+NOTE|NOTE|STATEMENT|ADVISORY)\s+REGARDING\s+)?"
+        r"(?:FORWARD[- ]LOOKING\s+(?:STATEMENTS|INFORMATION)|"
+        r"SAFE\s+HARBOR(?:\s+STATEMENT|\s+PROVISION|\s+FOR\s+FORWARD[- ]LOOKING)?|"
+        r"CAUTIONARY\s+(?:NOTE|STATEMENT|INFORMATION|LANGUAGE)\s*(?:REGARDING\s+FORWARD[- ]LOOKING)?)\b",
+        re.IGNORECASE,
     )
     for m in pattern.finditer(text):
         if m.start() < min_offset:
             continue
-        tail_lower = text[m.start() : m.start() + 3000].lower()
-        # Only trim if no Business Outlook / Guidance section follows after the Safe Harbor notice
-        if not re.search(r"\n\s*(?:business\s+outlook|third|fourth|first|second)\s+quarter[^\n]{0,40}outlook", tail_lower):
+        tail_lower = text[m.start() : m.start() + 3200].lower()
+        # Verify this is truly a legal safe-harbor section (mentions PSLRA, SEC filings, or actual results differing)
+        # or sits near the end of the narrative, and no Business Outlook section follows after it.
+        is_legal_block = any(
+            kw in tail_lower
+            for kw in (
+                "differ materially",
+                "litigation reform act",
+                "risks and uncertainties",
+                "undue reliance",
+                "form 10-k",
+                "sec filings",
+                "obligation to update",
+            )
+        ) or (len(text) - m.start() < 8000)
+        if not is_legal_block:
+            continue
+        if not re.search(
+            r"\n\s*(?:business\s+outlook|(?:third|fourth|first|second)\s+quarter[^\n]{0,40}(?:outlook|guidance))",
+            tail_lower,
+        ):
             return text[: m.start()].rstrip()
     return text
 
@@ -273,8 +297,10 @@ def parse_html_document(raw_html: str) -> tuple[str, list[list[list[str]]]]:
     return doc.full_text, doc.tables
 
 
-def select_earnings_exhibit_filename(index_json: dict[str, Any], primary_doc: str = "") -> str | None:
-    """Choose the primary Exhibit 99.1 earnings press release HTML/text file from EDGAR index.json."""
+def rank_candidate_earnings_exhibits(index_json: dict[str, Any], primary_doc: str = "") -> list[str]:
+    """Rank all candidate Exhibit 99* HTML/text files in an 8-K directory so multi-exhibit filings
+    (e.g., EX-99.1 call notice or cover note + EX-99.2 actual financial tables) are all screened.
+    """
     items = index_json.get("directory", {}).get("item", [])
     candidates: list[tuple[int, int, str]] = []
     for it in items:
@@ -291,22 +317,26 @@ def select_earnings_exhibit_filename(index_json: dict[str, Any], primary_doc: st
             score += 100
         elif "99" in lower:
             if re.search(r"99[\._\-]?0?[2345]\b|ex99[2345]", lower):
-                score += 20
+                score += 45
             else:
                 score += 75
-        if any(tok in lower for tok in ("er", "earn", "press", "release", "pr", "q1", "q2", "q3", "q4")):
+        if any(tok in lower for tok in ("er", "earn", "press", "release", "pr", "fin", "q1", "q2", "q3", "q4")):
             score += 25
-        if any(tok in lower for tok in ("slide", "pres", "deck", "script", "supplement")):
-            score -= 30
+        if any(tok in lower for tok in ("slide", "pres", "deck", "script", "transcript")):
+            score -= 35
         size_raw = str(it.get("size", "0")).replace(",", "")
         size_val = int(size_raw) if size_raw.isdigit() else 0
         if score > 0:
             candidates.append((score, size_val, name))
 
-    if not candidates:
-        return None
     candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    return candidates[0][2]
+    return [c[2] for c in candidates]
+
+
+def select_earnings_exhibit_filename(index_json: dict[str, Any], primary_doc: str = "") -> str | None:
+    """Choose the top-ranked Exhibit 99.1 earnings press release HTML/text file from EDGAR index.json."""
+    ranked = rank_candidate_earnings_exhibits(index_json, primary_doc=primary_doc)
+    return ranked[0] if ranked else None
 
 
 def extract_item202_issue_date(eight_k_text: str, period_end: date | None = None) -> date | None:
@@ -390,11 +420,14 @@ def _collapse_row_numbers(row: list[str]) -> list[tuple[int, float]]:
 REVENUE_ROW_LABELS = (
     "total operating revenue",
     "total operating revenues",
+    "total sales and revenues",
+    "consolidated sales and revenues",
     "total revenues",
     "total revenue",
     "total net revenue",
     "total net revenues",
     "total net sales",
+    "sales and revenues",
     "net revenues",
     "net revenue",
     "net sales",
@@ -412,6 +445,9 @@ class TableRevenueExtraction:
     yoy_growth_pp: float | None
     unit_multiplier: float
     matched_row_label: str
+    has_explicit_3m_header: bool = True
+    has_explicit_unit_header: bool = True
+    quarantine_reason: str | None = None
 
 
 def extract_table_3m_revenue(
@@ -430,9 +466,12 @@ def extract_table_3m_revenue(
     fallback_prev_yr = str(period_end.year - 2)
 
     doc_lower = full_text.lower()
+    doc_has_unit = any(
+        u in doc_lower for u in ("in thousands", "($000", "$ in thousands", "in millions", "millions of dollars", "in billions")
+    )
     doc_default_mult = 1_000.0 if ("(in thousands" in doc_lower and "(in millions" not in doc_lower) else 1_000_000.0
 
-    best_candidate: tuple[int, TableRevenueExtraction] | None = None
+    scored_candidates: list[tuple[int, TableRevenueExtraction]] = []
 
     for tbl in tables:
         if len(tbl) < 4:
@@ -444,14 +483,22 @@ def extract_table_3m_revenue(
             continue
         if "guidance" in header_blob or "outlook" in header_blob:
             continue
+        if "consolidating data" in header_blob or "consolidating adjustments" in header_blob:
+            continue
+        if re.match(r"^\s*(?:non[- ]?gaap|adjusted)\b", header_blob):
+            continue
 
         mult = doc_default_mult
+        has_tbl_unit = False
         if "in thousands" in header_blob or "($000" in header_blob or "$ in thousands" in header_blob:
             mult = 1_000.0
+            has_tbl_unit = True
         elif "in billions" in header_blob:
             mult = 1_000_000_000.0
+            has_tbl_unit = True
         elif "in millions" in header_blob or "millions of dollars" in header_blob:
             mult = 1_000_000.0
+            has_tbl_unit = True
 
         full_blob = " ".join(" ".join(r) for r in tbl[:25]).lower()
         is_income_stmt = sum(
@@ -461,6 +508,12 @@ def extract_table_3m_revenue(
         if is_income_stmt == 0:
             continue
 
+        has_shorthand_q = bool(
+            re.search(
+                r"\b(?:[1-4]q\s*['’]?\d{2,4}|q[1-4]\s*['’]?\d{2,4}|(?:first|second|third|fourth)\s+quarter)\b",
+                header_blob,
+            )
+        )
         has_three_months = (
             "three months" in header_blob
             or "three and " in header_blob
@@ -468,7 +521,17 @@ def extract_table_3m_revenue(
             or "quarters ended" in header_blob
             or "13 weeks" in header_blob
             or "12 weeks" in header_blob
+            or has_shorthand_q
         )
+        has_only_ytd_or_fy = (not has_three_months) and bool(
+            re.search(
+                r"\b(?:six\s+months|nine\s+months|twelve\s+months|year\s+ended|years\s+ended|"
+                r"full[- ]year|[12]h\s*['’]?\d{2,4}|[69]m\s*['’]?\d{2,4}|fy\s*['’]?\d{2,4})\b",
+                header_blob,
+            )
+        )
+        if has_only_ytd_or_fy:
+            continue
         col_hdr_blob = " ".join(
             " ".join(r) for r in header_rows if "three and " not in " ".join(r).lower()
         ).lower()
@@ -548,10 +611,16 @@ def extract_table_3m_revenue(
                     cur_val_raw, prior_val_raw = prior_val_raw, cur_val_raw
 
             eff_mult = 1.0 if cur_val_raw > 50_000_000 else mult
+            has_unit_resolved = bool(has_tbl_unit or doc_has_unit or cur_val_raw > 50_000_000)
             cur_usd = cur_val_raw * eff_mult
+            raw_prior_nonpos = (prior_val_raw is not None and prior_val_raw <= 0)
             prior_usd = (prior_val_raw * eff_mult) if (prior_val_raw is not None and prior_val_raw > 0) else None
             if prior_usd is not None and not (0.2 <= cur_usd / prior_usd <= 5.0):
                 prior_usd = None
+
+            q_reason: str | None = None
+            if raw_prior_nonpos:
+                q_reason = "nonpositive_prior_year_base"
 
             yoy_pp = (
                 round(100.0 * (cur_usd - prior_usd) / prior_usd, 4)
@@ -565,11 +634,36 @@ def extract_table_3m_revenue(
                 yoy_growth_pp=yoy_pp,
                 unit_multiplier=eff_mult,
                 matched_row_label=raw_label,
+                has_explicit_3m_header=bool(has_three_months),
+                has_explicit_unit_header=has_unit_resolved,
+                quarantine_reason=q_reason,
             )
-            if best_candidate is None or table_score > best_candidate[0]:
-                best_candidate = (table_score, cand)
+            scored_candidates.append((table_score, cand))
 
-    return best_candidate[1] if best_candidate is not None else None
+    if not scored_candidates:
+        return None
+    scored_candidates.sort(key=lambda x: x[0], reverse=True)
+    best_score, best_cand = scored_candidates[0]
+    # Check for conflicting equal-priority rows differing by > 1% in the same release
+    tied_conflicts = [
+        c
+        for sc, c in scored_candidates[1:]
+        if sc == best_score
+        and best_cand.current_3m_revenue_usd > 0
+        and abs(c.current_3m_revenue_usd - best_cand.current_3m_revenue_usd) / best_cand.current_3m_revenue_usd > 0.01
+    ]
+    if tied_conflicts and best_cand.quarantine_reason is None:
+        best_cand = TableRevenueExtraction(
+            current_3m_revenue_usd=best_cand.current_3m_revenue_usd,
+            prior_year_3m_revenue_usd=best_cand.prior_year_3m_revenue_usd,
+            yoy_growth_pp=best_cand.yoy_growth_pp,
+            unit_multiplier=best_cand.unit_multiplier,
+            matched_row_label=best_cand.matched_row_label,
+            has_explicit_3m_header=best_cand.has_explicit_3m_header,
+            has_explicit_unit_header=best_cand.has_explicit_unit_header,
+            quarantine_reason="conflicting_equal_priority_revenue_rows",
+        )
+    return best_cand
 
 
 @dataclass(frozen=True)
@@ -1108,6 +1202,52 @@ def neuter_narrative_text(
     )
 
 
+_CALL_NOTICE_RE = re.compile(
+    r"\b(?:will\s+(?:host|hold|conduct)\s+a\s+conference\s+call|"
+    r"schedules?\s+(?:first|second|third|fourth|[1-4]q|q[1-4]|quarterly|annual)[^\n]{0,45}"
+    r"(?:earnings|results|conference\s+call)|"
+    r"to\s+announce\s+(?:first|second|third|fourth|[1-4]q|q[1-4]|quarterly)[^\n]{0,35}results\s+on)\b",
+    re.IGNORECASE,
+)
+
+_PRELIMINARY_RESULTS_RE = re.compile(
+    r"\b(?:preliminary\s+(?:and\s+unaudited\s+)?(?:fourth|first|second|third|quarterly|q[1-4]|[1-4]q|"
+    r"full[- ]year|financial|revenue|sales)|"
+    r"announces\s+preliminary|selected\s+preliminary)\b",
+    re.IGNORECASE,
+)
+
+_ADJUSTED_REVENUE_COMMENTARY_RE = re.compile(
+    r"\b(?:adjusted\s+(?:operating\s+)?(?:revenue[s]?|net\s+sales)|"
+    r"excluding\s+(?:third[- ]party\s+)?refinery\s+sales|"
+    r"organic\s+(?:constant[- ]currency\s+)?(?:revenue[s]?|net\s+sales|sales)|"
+    r"in\s+constant\s+currenc(?:y|ies))\b",
+    re.IGNORECASE,
+)
+
+
+def classify_release_document_kind(
+    doc: ParsedHTMLDocument,
+    table_revenue: TableRevenueExtraction | None,
+) -> str:
+    """Classify an 8-K exhibit into:
+      - `"full_results_release"` (contains a 3-month consolidated revenue table)
+      - `"call_notice_or_schedule"` (schedules an earnings call/release date without actual tables, e.g., Terex Oct 21)
+      - `"preliminary_results"` (reports preliminary revenue prior to full tables, e.g., ISRG JPM Jan 15)
+      - `"other_or_non_results"`
+    """
+    head = doc.full_text[:3500]
+    if table_revenue is not None and table_revenue.current_3m_revenue_usd > 0:
+        if _PRELIMINARY_RESULTS_RE.search(head) and len(doc.tables) <= 1:
+            return "preliminary_results"
+        return "full_results_release"
+    if _PRELIMINARY_RESULTS_RE.search(head):
+        return "preliminary_results"
+    if _CALL_NOTICE_RE.search(head) and len(doc.full_text) < 9000:
+        return "call_notice_or_schedule"
+    return "other_or_non_results"
+
+
 @dataclass(frozen=True)
 class ParsedReleaseBundle:
     """Unified output of parsing a Form 8-K + Exhibit 99.1 earnings release."""
@@ -1122,6 +1262,8 @@ class ParsedReleaseBundle:
     driver_snippets: dict[str, list[str]]
     prose_narrative: str | None
     neutered_narrative: str | None
+    release_kind: str = "full_results_release"
+    commentary_basis_differs_from_gaap: bool = False
 
 
 def parse_complete_8k_release(
@@ -1153,12 +1295,16 @@ def parse_complete_8k_release(
             driver_snippets={},
             prose_narrative=None,
             neutered_narrative=None,
+            release_kind="missing_exhibit",
+            commentary_basis_differs_from_gaap=False,
         )
 
     ex99_sha = hashlib.sha256(raw_ex99_html.encode("utf-8")).hexdigest()
     doc = parse_html_document_structured(raw_ex99_html)
     dateline_dt = extract_ex99_dateline_date(doc.full_text, period_end=period_end)
     trev = extract_table_3m_revenue(doc.tables, period_end, full_text=doc.full_text)
+    rel_kind = classify_release_document_kind(doc, trev)
+    basis_diff = bool(_ADJUSTED_REVENUE_COMMENTARY_RE.search(doc.prose_narrative[:8000]))
 
     ref_rev = reference_quarterly_revenue_usd
     if ref_rev is None and trev is not None and trev.current_3m_revenue_usd > 0:
@@ -1204,4 +1350,6 @@ def parse_complete_8k_release(
         driver_snippets=snippets,
         prose_narrative=prose_clipped,
         neutered_narrative=neutered,
+        release_kind=rel_kind,
+        commentary_basis_differs_from_gaap=basis_diff,
     )

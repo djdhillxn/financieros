@@ -1,35 +1,41 @@
-# Learning to Read Across Firms: Cross-Company Earnings Intelligence
+# Learning to Read Across Firms: Directional Information Transfer from Corporate Earnings Disclosures
 
-End-to-end empirical research codebase studying **directional information transfer and de-biased causal attribution across corporate earnings disclosures** using 100% public SEC EDGAR filings and chronologically consistent language models (`manelalab/chrono-bert-v1-*` and frozen `Qwen/Qwen2.5-32B-Instruct-AWQ`).
+End-to-end empirical financial economics & NLP research codebase studying **whether management explanations accompanying early-reporting peer financial surprises improve out-of-sample forecasts of competitors' subsequently disclosed quarterly revenue growth** (`H1`) and **whether shared-demand surprises carry a more positive transfer slope than competitive-gain surprises** (`H2`), built 100% on public point-in-time SEC EDGAR filings.
 
-## Local MacBook $\leftrightarrow$ Google Colab + Google Drive Workflow
+---
 
-1. **Local MacBook (`~10 MB` footprint, zero external dependencies required for unit tests):**
-   ```bash
-   # Run all point-in-time invariance, parser, graph, tuning, and falsification unit tests locally
-   PYTHONPATH=src python3 -m unittest discover -s tests -v
-   ```
-2. **Package or Push to Google Colab:**
-   - Either push this repo to GitHub and set `GIT_REPO_URL` in [notebooks/colab_pipeline.ipynb](file:///Users/dhillo/Garage/financieros/notebooks/colab_pipeline.ipynb), **or** zip the repo (excluding `data/`) into `MyDrive/earnings_readthrough/financieros.zip`:
-     ```bash
-     zip -r financieros.zip pyproject.toml README.md configs src scripts notebooks tests
-     ```
-3. **Run on Google Colab + Google Drive ([notebooks/colab_pipeline.ipynb](file:///Users/dhillo/Garage/financieros/notebooks/colab_pipeline.ipynb)):**
-   - **Stage 1 (Cells 1–4, CPU or any runtime):** Streams SEC bulk `submissions.zip` + `companyfacts.zip`, downloads & parses `10-K Item 1` and `8-K EX-99.1` releases with automatic 500-filing Drive checkpoints (retrying transient HTTP blips automatically), builds monthly point-in-time 10-K competitor graphs across both canonical clocks (`pre_target_3d` and `first_peer_plus_1d`), tunes & fits `M0–M3`, and saves Zstd Parquet flat tables plus `run1_baseline_bundle.zip` (`< 2 MB`) to Drive.
-   - **Stage 2 (Cells 5–8, `A100` or `L4` GPU):** Runs guided-JSON quote-verified `Qwen/Qwen2.5-32B-Instruct-AWQ` (`vLLM`, frozen Sept 2024), trains rolling annual `ChronoBERT-{Y-1}1231` extractors (`fp32` master weights + `bf16` autocast, per-channel class weights, length-sorted `2048`-token batches, compact `float16` `.npz` embeddings), evaluates the 9-model ladder (`M0..M4`, `M5_dict`, `M5_core`, `M5_full`, `M6`), runs `< 15s` vectorized 1,000× explanation shuffles + true out-of-sector re-fitted `LOSO` + `F6` pre- vs. post-cutoff look-ahead decomposition, and exports `results_bundle.zip` (`< 15 MB`, including `RESULTS_SUMMARY.md` and all 4 PNG figures) to Drive.
+## Protocol V2 Architecture (`configs/protocol_v2.toml`)
 
-## Repository Structure
+1. **Survivorship-Free Industrial Cohort & Attrition Conservation (`SIC 35–38`, `2011–2026`):**
+   - Full 2-digit U.S. GAAP USD calendar-fiscal-year industrial groups (`35` Industrial Machinery, `36` Electronic & Electrical Equipment, `37` Transportation Equipment, `38` Instruments & Medical Products), corporate-family deduplication, and exact population-at-risk tracking (`CohortFlowLedger`).
+2. **Vintage-Hardened Accounting & SEC EDGAR Business-Day Clock (`first_peer_plus_1bd`):**
+   - First-filed (`argmin(filed)`) quarterly revenue and comparative prior-year base tracking, discontinued-operations recast denominator wedge detection (e.g., Terex Q3 2019 `9.84 pp` wedge), multi-exhibit/conference-call-notice screening, `EX-99` vs. `10-Q/10-K` reconciliation (`0.50%` / `0.25 pp`), `17:30 ET` EDGAR dissemination roll, and deterministic next-EDGAR-business-day forecast cutoffs ($\tau_{i,q}$) with zero ex-post primary peer substitution.
+3. **18-Month Anonymized Unigram+Bigram `10-K Item 1` Peer Network:**
+   - Strips issuer names and tickers before TF-IDF unigram+bigram cosine similarity, enforces an 18-month (`548`-day) 10-K freshness cap frozen at quarter close, locks top-5 within-`SIC2` rivals, and exports 60 blind development pairs for rivalry review.
+4. **Scoped 3-Sentence Window Attribution Engine (`D, C, F`) & Pre-2022 Frozen Encoder Heads:**
+   - Exact `[char_start, char_end]` 3-sentence segmentation (`prose[char_start:char_end] == verbatim_span`) excluding safe-harbor notices (`TXN`), share buybacks (`LUV`), and forward guidance / non-sales expenses (`DAL`); clause-localized offsetting-driver polarity (Caterpillar Q3 2019); CIK-disjoint `1,200 / 250 / 100` annotation workflow; and frozen pre-2022 `FinBERT` (`5b0dae1`) / `ChronoBERT-20201231` window heads with zero test-time teacher dependencies.
+5. **Single-Stage Cumulative Revision Ladder (`Z -> P -> O -> N -> N_GBT -> A -> G`) & Signed QC Gates:**
+   - Jointly refitted `5.0 pp` mean-loss ridge Huber regression on $r_{i,q} = g_{i,q} - b_{i,q}$ with training-fold p1/p99 pre-product winsorization, one common penalty $\lambda^* \in \{0.001, 0.01, 0.1, 1.0\}$ locked on `Model A` (`2020–2021` validation), depth-3 `N_GBT` nonlinear numerical challenger, matched-DOF `G_capacity` control, and Pre-Test QC Gates 1–4 (with automatic `drop C -> s * D only` contingency before unsealing `2022–2025`).
+6. **Circular Block Bootstrap, Panel EPA, Predetermined Challenges 01–03 & Interactive HTML Inspector:**
+   - 2-quarter and 4-quarter circular block bootstrap CIs, Qu–Timmermann–Zhu (2024) Panel EPA test, 3-way `(Target, Source, Quarter)` clustered SEs, Challenge 01 within-`(SIC2, Quarter)` joint `A & G` source shuffle (`movable_source_fraction`, zero cross-industry merging), Challenge 02–03 sensitivities, matched-quarter `H2` marginal transfer slopes, Figure 5 quarterly paired-gain bar chart, and standalone `interactive_readthrough_inspector.html`.
 
-- `configs/protocol_v1.toml` — Frozen universe, split dates (`2016–2026Q3`), clock buffers, XBRL revenue waterfall, and Colab/GPU settings.
-- `src/earnings_readthrough/`
-  - `pit_clock.py` — US/Eastern asymmetric four-clock validator (`Peer = MAX EDGAR acceptance`, `Target = MIN earliest wire/pre-announcement reveal - 1d buffer`).
-  - `xbrl_engine.py` — First-reported (`argmin(filed)`) consolidated XBRL quarterly revenue parser + Q4 `FY - 9M_YTD` derivation.
-  - `entity_neuterer.py` — Deterministic brand, nickname, apostrophe, peer gazetteer (`[OTHER_FIRM]`), executive (`[EXEC]`), wire city (`[CITY]`), URL/email, date, and number masker.
-  - `ex99_parser.py` — Form 8-K `EX-99.1` prose-vs-table separator, 3-month GAAP revenue table matcher (`60/60` live audit), organic/constant-currency bridge, and Q-ahead guidance extractor.
-  - `ingest/` — Bulk SEC zip streamer (`bulk_panel.py`), 10-K Item 1 extractor (`item1_parser.py`), retry-safe checkpointed async fetcher (`async_filings.py`), and monthly-graph flat-table panel assembler (`panel_assembler.py`).
-  - `graph/` — Point-in-time 10-K TF-IDF competitor network with `scipy.sparse` fast-path and `tnic_hhi` concentration (`tnic_pit.py`) + `ChronoBERT` paragraph segment router (`segment_router.py`).
-  - `nlp/` — Loughran–McDonald sentiment (`sentiment_lm.py`), zero-LLM phrase-rule DEACS benchmark (`dictionary_deacs.py`), `vLLM` quote-verified teacher (`teacher_vllm.py`), and rolling `ChronoBERT-{Y-1}1231` student (`student_chronobert.py`).
-  - `models/` — IRLS Huber regressor (`linear_huber.py`), validation-locked `M0–M3` baselines (`baselines.py`), null-space projector (`nullspace.py`), and validation-locked `M4 / M5_dict / M5_core / M5_full / M6` transfer gates (`transfer.py`).
-  - `eval/` — Quarter-block bootstrap, two-way clustered SEs, directional revision hit rates & HHI splits (`metrics.py`), 6 stress/placebo/look-ahead tests (`stress_tests.py`), and 4-figure `< 15 MB` bundle exporter (`bundle_exporter.py`).
-- `scripts/colab_cli.py` & `notebooks/colab_pipeline.ipynb` — Turnkey Colab + Google Drive runners.
-- `tests/` — Point-in-time mutation invariance & parser tests (`test_pit_invariance.py`) and full synthetic market, graph, tuning, and falsification integration tests (`test_end_to_end_pipeline.py`).
+---
+
+## Quickstart (Zero-Dependency Local MacBook & Google Colab)
+
+```bash
+# 1. Run full V1 + V2 unit and integration test suites locally (zero external packages required)
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+
+# 2. Run live SEC EDGAR historical pilot audit (Caterpillar, Terex, Allison, Delta/United, SIC 35-38)
+#    and generate results/pilot_v2/interactive_readthrough_inspector.html
+PYTHONPATH=src python3 scripts/run_pilot_audit.py
+
+# 3. Run full-panel Protocol V2 workflow on Google Colab + Google Drive
+PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml --start-year 2011 ingest-panel
+PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml --start-year 2011 fetch-filings
+PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml export-v2-annotations
+PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml train-v2-window-encoder
+PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml evaluate-v2-qc-gates
+PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml --permutations 500 run-v2-sealed-eval
+```

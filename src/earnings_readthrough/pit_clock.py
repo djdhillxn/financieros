@@ -1,14 +1,18 @@
-"""Asymmetric Four-Clock Point-in-Time Validator.
+"""Asymmetric Four-Clock & EDGAR Business-Day Point-in-Time Validator.
 
 Guarantees zero timestamp look-ahead leakage when pairing early-announcing peers
 with unannounced target firms:
-  1. Peer availability uses an UPPER bound: exact SEC EDGAR 8-K acceptanceDateTime
-     converted to America/New_York (or 23:59:59 ET on filing_date if timestamp absent).
-  2. Target unannounced eligibility uses a LOWER bound: minimum across 8-K acceptance,
+  1. Peer availability uses a conservative UPPER bound:
+     - In V2 business-day mode (`compute_peer_dissemination_date_et`), takes the latest of
+       the release dateline, Item 2.02 issue date, assigned EDGAR filing date, and effective
+       EDGAR acceptance dissemination business day (rolling filings accepted after 17:30 ET
+       or on weekends/holidays to the next EDGAR business day).
+     - Canonical V2 forecast cutoff (`compute_forecast_cutoff_from_peer_et`): `23:59:59 ET`
+       on the next EDGAR business day (`+extra_business_days` for timing sensitivities).
+  2. Target unannounced eligibility uses a strict LOWER bound: minimum across 8-K acceptance,
      valid post-quarter 8-K reportDate, parsed Item 2.02 press-release issue date,
-     parsed Exhibit 99.1 dateline, any preliminary earnings 8-K date, and 10-Q/10-K
-     acceptance, evaluated at 00:00:00 ET for date-only signals, minus a configurable
-     safety buffer (default: 1 calendar day).
+     parsed Exhibit 99.1 dateline, any preliminary earnings / Reg-FD (Item 7.01/8.01) 8-K date,
+     and 10-Q/10-K acceptance, evaluated at 00:00:00 ET for date-only signals.
 """
 
 from __future__ import annotations
@@ -18,6 +22,105 @@ from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 NY_TZ = ZoneInfo("America/New_York")
+
+
+def _nth_weekday_of_month(year: int, month: int, weekday: int, n: int) -> date:
+    """Return nth occurrence (1-based) of `weekday` (0=Mon..6=Sun) in `(year, month)`."""
+    first = date(year, month, 1)
+    offset = (weekday - first.weekday()) % 7
+    return first + timedelta(days=offset + 7 * (n - 1))
+
+
+def _last_weekday_of_month(year: int, month: int, weekday: int) -> date:
+    if month == 12:
+        last_d = date(year, 12, 31)
+    else:
+        last_d = date(year, month + 1, 1) - timedelta(days=1)
+    offset = (last_d.weekday() - weekday) % 7
+    return last_d - timedelta(days=offset)
+
+
+def _observed_fixed_holiday(year: int, month: int, day: int) -> date:
+    d = date(year, month, day)
+    if d.weekday() == 5:  # Saturday -> observed Friday
+        return d - timedelta(days=1)
+    if d.weekday() == 6:  # Sunday -> observed Monday
+        return d + timedelta(days=1)
+    return d
+
+
+def _easter_sunday(year: int) -> date:
+    """Anonymous Gregorian algorithm for Easter Sunday (used to identify Good Friday)."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l_val = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l_val) // 451
+    month = (h + l_val - 7 * m + 114) // 31
+    day = ((h + l_val - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
+
+
+_EDGAR_HOLIDAYS_CACHE: dict[int, frozenset[date]] = {}
+
+
+def edgar_holidays_for_year(year: int) -> frozenset[date]:
+    """Return U.S. Federal / SEC EDGAR & NYSE closed holidays for `year`."""
+    cached = _EDGAR_HOLIDAYS_CACHE.get(year)
+    if cached is not None:
+        return cached
+
+    holidays: set[date] = {
+        _observed_fixed_holiday(year, 1, 1),  # New Year's Day
+        _nth_weekday_of_month(year, 1, 0, 3),  # MLK Jr. Day (3rd Monday Jan)
+        _nth_weekday_of_month(year, 2, 0, 3),  # Presidents' Day (3rd Monday Feb)
+        _easter_sunday(year) - timedelta(days=2),  # Good Friday (market/financial close)
+        _last_weekday_of_month(year, 5, 0),  # Memorial Day (last Monday May)
+        _observed_fixed_holiday(year, 7, 4),  # Independence Day
+        _nth_weekday_of_month(year, 9, 0, 1),  # Labor Day (1st Monday Sept)
+        _nth_weekday_of_month(year, 10, 0, 2),  # Columbus Day (SEC federal holiday)
+        _observed_fixed_holiday(year, 11, 11),  # Veterans Day (SEC federal holiday)
+        _nth_weekday_of_month(year, 11, 3, 4),  # Thanksgiving Day (4th Thursday Nov)
+        _observed_fixed_holiday(year, 12, 25),  # Christmas Day
+    }
+    if year >= 2021:
+        holidays.add(_observed_fixed_holiday(year, 6, 19))  # Juneteenth National Independence Day
+    # Handle Dec 31 observed New Year's Day when Jan 1 of year+1 falls on Saturday
+    if date(year + 1, 1, 1).weekday() == 5:
+        holidays.add(date(year, 12, 31))
+
+    frozen = frozenset(holidays)
+    _EDGAR_HOLIDAYS_CACHE[year] = frozen
+    return frozen
+
+
+def is_edgar_business_day(d: date) -> bool:
+    """Return True if `d` is a Monday-Friday non-holiday SEC EDGAR business day."""
+    if d.weekday() >= 5:
+        return False
+    return d not in edgar_holidays_for_year(d.year)
+
+
+def next_edgar_business_day(d: date, n_days: int = 1) -> date:
+    """Advance `n_days` (>= 1) EDGAR business days strictly after `d` (or roll `d` if `n_days == 0`)."""
+    cur = d
+    if n_days <= 0:
+        while not is_edgar_business_day(cur):
+            cur += timedelta(days=1)
+        return cur
+    rem = n_days
+    while rem > 0:
+        cur += timedelta(days=1)
+        if is_edgar_business_day(cur):
+            rem -= 1
+    return cur
 
 
 def parse_edgar_acceptance_et(acceptance_str: str | None, fallback_filing_date: date | None = None) -> datetime:
@@ -30,15 +133,12 @@ def parse_edgar_acceptance_et(acceptance_str: str | None, fallback_filing_date: 
         if "T" in s and ("+" in s[10:] or "-" in s[10:]):
             return datetime.fromisoformat(s).astimezone(NY_TZ)
         if "T" in s:
-            # Naive ISO string from SEC submissions API is UTC
             dt_utc = datetime.fromisoformat(s).replace(tzinfo=timezone.utc)
             return dt_utc.astimezone(NY_TZ)
         if len(s) == 14 and s.isdigit():
-            # Legacy SEC header format YYYYMMDDHHMMSS is already Eastern Time
             dt_et = datetime.strptime(s, "%Y%m%d%H%M%S").replace(tzinfo=NY_TZ)
             return dt_et
     if fallback_filing_date is not None:
-        # Strict upper-bound fallback: end of filing day in ET
         return datetime.combine(fallback_filing_date, time(23, 59, 59), tzinfo=NY_TZ)
     raise ValueError("Cannot construct acceptance timestamp: both acceptance_str and fallback_filing_date are None.")
 
@@ -67,6 +167,7 @@ class EarningsReleaseTimestamps:
     prelim_8k_date: date | None = None
     ten_qk_filing_date: date | None = None
     ten_qk_acceptance_et: datetime | None = None
+    other_8k_preannounce_date: date | None = None
 
 
 @dataclass(frozen=True)
@@ -79,12 +180,73 @@ class TargetRevealResolution:
 
 
 def compute_peer_available_et(ev: EarningsReleaseTimestamps) -> datetime:
-    """Strict UPPER bound on when Peer j's earnings release is publicly available on EDGAR."""
+    """Strict UPPER bound instant on when Peer j's earnings release is publicly available on EDGAR."""
     if ev.eight_k_acceptance_et is not None:
-        return ev.eight_k_acceptance_et
+        base_dt = ev.eight_k_acceptance_et
+        # Also ensure assigned filing_date / release dates are never strictly later than base_dt.date()
+        late_dates = [
+            d
+            for d in (ev.eight_k_filing_date, ev.item202_issue_date, ev.ex99_dateline_date)
+            if d is not None and d > base_dt.date() and (d - base_dt.date()).days <= 14
+        ]
+        if late_dates:
+            return end_of_day_et(max(late_dates))
+        return base_dt
     if ev.eight_k_filing_date is not None:
         return end_of_day_et(ev.eight_k_filing_date)
     raise ValueError(f"Peer {ev.ticker} ({ev.cik}) period {ev.period_end} has no Form 8-K timestamp.")
+
+
+def compute_peer_dissemination_date_et(
+    ev: EarningsReleaseTimestamps,
+    dissemination_cutoff_hour: int = 17,
+    dissemination_cutoff_minute: int = 30,
+) -> date:
+    """Conservative V2 source-available EDGAR business date:
+    Takes the latest of release date, Item 2.02 date, assigned filing date, and effective
+    EDGAR dissemination business date (rolling post-17:30 ET acceptances to next business day).
+    """
+    candidates: list[date] = []
+    if ev.eight_k_acceptance_et is not None:
+        acc_et = ev.eight_k_acceptance_et.astimezone(NY_TZ)
+        acc_d = acc_et.date()
+        cutoff_t = time(dissemination_cutoff_hour, dissemination_cutoff_minute, 0)
+        if not is_edgar_business_day(acc_d):
+            eff_d = next_edgar_business_day(acc_d, n_days=0)
+        elif acc_et.timetz().replace(tzinfo=None) > cutoff_t:
+            eff_d = next_edgar_business_day(acc_d, n_days=1)
+        else:
+            eff_d = acc_d
+        candidates.append(eff_d)
+
+    if ev.eight_k_filing_date is not None:
+        candidates.append(next_edgar_business_day(ev.eight_k_filing_date, n_days=0))
+
+    ref_d = ev.eight_k_filing_date or (ev.eight_k_acceptance_et.date() if ev.eight_k_acceptance_et else None)
+    for rel_d in (ev.item202_issue_date, ev.ex99_dateline_date):
+        if rel_d is not None and rel_d > ev.period_end:
+            if ref_d is None or abs((rel_d - ref_d).days) <= 14:
+                candidates.append(next_edgar_business_day(rel_d, n_days=0))
+
+    if not candidates:
+        raise ValueError(f"Peer {ev.ticker} ({ev.cik}) period {ev.period_end} has no Form 8-K dissemination date.")
+    return max(candidates)
+
+
+def compute_forecast_cutoff_from_peer_et(
+    peer: EarningsReleaseTimestamps,
+    business_days_after: int = 1,
+    dissemination_cutoff_hour: int = 17,
+    dissemination_cutoff_minute: int = 30,
+) -> datetime:
+    """Return `23:59:59 ET` on the `business_days_after`-th EDGAR business day following source availability."""
+    src_date = compute_peer_dissemination_date_et(
+        peer,
+        dissemination_cutoff_hour=dissemination_cutoff_hour,
+        dissemination_cutoff_minute=dissemination_cutoff_minute,
+    )
+    cutoff_date = next_edgar_business_day(src_date, n_days=max(business_days_after, 1))
+    return end_of_day_et(cutoff_date)
 
 
 def resolve_target_earliest_reveal(ev: EarningsReleaseTimestamps) -> TargetRevealResolution:
@@ -115,6 +277,7 @@ def resolve_target_earliest_reveal(ev: EarningsReleaseTimestamps) -> TargetRevea
         (ev.item202_issue_date, "item202_issue_date_00et"),
         (ev.ex99_dateline_date, "ex99_dateline_00et"),
         (ev.prelim_8k_date, "prelim_8k_date_00et"),
+        (ev.other_8k_preannounce_date, "other_8k_preannounce_00et"),
     ):
         if d_val is not None:
             if d_val <= ev.period_end:
@@ -173,6 +336,8 @@ def evaluate_peer_target_clock(
     safety_buffer_days: int = 1,
     min_lead_days: int = 2,
     max_lead_days: int = 40,
+    use_edgar_business_day_cutoff: bool = False,
+    business_days_after_peer: int = 1,
 ) -> PairEligibilityResult:
     """Certify whether Peer j can strictly inform Target i at decision clock tau_et."""
     if peer.cik == target.cik:
@@ -201,8 +366,12 @@ def evaluate_peer_target_clock(
             0.0,
         )
 
-    # Default canonical clock: 23:59:59 ET on the calendar day AFTER peer's 8-K EDGAR acceptance
-    tau = forecast_tau_et if forecast_tau_et is not None else end_of_day_et(peer_avail.date() + timedelta(days=1))
+    if forecast_tau_et is not None:
+        tau = forecast_tau_et
+    elif use_edgar_business_day_cutoff:
+        tau = compute_forecast_cutoff_from_peer_et(peer, business_days_after=business_days_after_peer)
+    else:
+        tau = end_of_day_et(peer_avail.date() + timedelta(days=1))
 
     if peer_avail > tau:
         return PairEligibilityResult(
@@ -232,7 +401,6 @@ def evaluate_peer_target_clock(
             lead_days,
         )
 
-    # Enforce strict buffer: tau + safety_buffer_days < target_earliest_reveal_et
     if tau + timedelta(days=safety_buffer_days) >= target_res.earliest_reveal_et:
         return PairEligibilityResult(
             False,

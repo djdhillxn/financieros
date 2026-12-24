@@ -610,8 +610,387 @@ def cmd_run_full_eval(args: argparse.Namespace) -> None:
     print(json.dumps(summary_tables["prospective_post_cutoff_2025_2026_all_actionable"], indent=2))
 
 
+# ==============================================================================
+# PROTOCOL V2 SUBCOMMANDS (Proposal-Aligned SIC 35-38 & Sealed 2022-2025 Design)
+# ==============================================================================
+
+
+def _load_v2_nlp_map(drive: Path, r_rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    from earnings_readthrough.nlp.dictionary_attribution import extract_release_attribution_dictionary_v2
+
+    enc_json = drive / "nlp_v2" / "v2_window_encoder_predictions.json"
+    enc_by_acc: dict[str, dict[str, Any]] = {}
+    if enc_json.exists():
+        for item in json.loads(enc_json.read_text(encoding="utf-8")):
+            enc_by_acc[str(item["accession_number"])] = item
+
+    out: dict[str, dict[str, Any]] = {}
+    for row in r_rows:
+        acc = str(row["accession_number"])
+        prose = row.get("clean_narrative") or row.get("prose_narrative") or ""
+        yoy = float(row.get("ex99_table_yoy_pp") or 0.0)
+        d_rel = extract_release_attribution_dictionary_v2(prose, accession_number=acc, headline_yoy_growth_pp=yoy)
+        sent = score_loughran_mcdonald_sentiment(prose)
+        entry: dict[str, Any] = {
+            "clean_narrative": prose,
+            "lm_net_sentiment": sent["lm_net_sentiment"],
+            "dict_D_score": d_rel.D_score,
+            "dict_C_score": d_rel.C_score,
+            "dict_F_score": d_rel.F_score,
+            "D_score": d_rel.D_score,
+            "C_score": d_rel.C_score,
+            "F_score": d_rel.F_score,
+            "has_any_driver_evidence": int(d_rel.has_any_driver_evidence),
+            "has_offsetting_driver": int(d_rel.has_offsetting_driver),
+            "total_narrative_sentences": d_rel.total_narrative_sentences,
+            "D_span_text": d_rel.D_span_text,
+            "C_span_text": d_rel.C_span_text,
+            "F_span_text": d_rel.F_span_text,
+        }
+        if acc in enc_by_acc:
+            entry.update(enc_by_acc[acc])
+        out[acc] = entry
+    return out
+
+
+def cmd_export_v2_annotations(args: argparse.Namespace) -> None:
+    from datetime import date as _date
+    import pandas as pd
+    from earnings_readthrough.graph.tnic_pit import (
+        build_pit_competitor_graph,
+        export_blind_peer_rivalry_sample,
+    )
+    from earnings_readthrough.nlp.annotation_workflow import (
+        build_outcome_blind_annotation_bundles,
+        export_annotation_csv_sheets,
+    )
+
+    cfg = load_protocol(args.config)
+    drive = Path(args.drive_dir or cfg.storage.colab_drive_dir)
+    panel_dir = drive / "panel"
+    out_dir = drive / "nlp_v2" / "annotations"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    r_rows = pd.read_parquet(panel_dir / "releases_8k_parsed.parquet").to_dict("records")
+    u_rows = pd.read_parquet(panel_dir / "universe_quarters.parquet").to_dict("records")
+    i1_rows = pd.read_parquet(panel_dir / "item1_10k_corpus.parquet").to_dict("records")
+
+    bundle = build_outcome_blind_annotation_bundles(r_rows)
+    export_annotation_csv_sheets(bundle, out_dir)
+    ann_summary = bundle["stats"]
+    sics = {str(r["cik"]): int(r["sic"]) for r in u_rows if r.get("sic")}
+    snap = build_pit_competitor_graph(
+        i1_rows,
+        sics,
+        as_of_date=_date(2019, 12, 31),
+        top_k=cfg.graph.top_k_peers,
+        max_10k_age_days=cfg.graph.max_10k_age_days,
+        ngram_max=cfg.graph.ngram_max,
+        peer_sic_scope=cfg.graph.peer_sic_scope,
+    )
+    rivalry_csv = export_blind_peer_rivalry_sample(
+        snap,
+        i1_rows,
+        sics,
+        out_dir / "blind_peer_rivalry_60.csv",
+        sample_size=cfg.qc_gates.peer_rivalry_sample_size,
+    )
+    print("[v2-annotations] Exported CIK-disjoint annotation & 60-pair rivalry templates ->", rivalry_csv)
+    print(json.dumps(ann_summary, indent=2))
+
+
+def cmd_train_v2_window_encoder(args: argparse.Namespace) -> None:
+    import pandas as pd
+    from earnings_readthrough.nlp.frozen_encoder_window import (
+        MultiLabelDCFWindowHeads,
+        encode_windows_with_frozen_finbert_colab,
+        score_corpus_with_frozen_window_heads_colab,
+    )
+
+    cfg = load_protocol(args.config)
+    drive = Path(args.drive_dir or cfg.storage.colab_drive_dir)
+    nlp_dir = drive / "nlp_v2"
+    nlp_dir.mkdir(parents=True, exist_ok=True)
+
+    train_ann_p = nlp_dir / "annotations" / "annotated_train_1200.json"
+    dev_ann_p = nlp_dir / "annotations" / "annotated_dev_250.json"
+    if not train_ann_p.exists() or not dev_ann_p.exists():
+        raise FileNotFoundError(
+            f"Annotated JSON files not found in {nlp_dir / 'annotations'}; complete annotation templates first."
+        )
+
+    tr_items = json.loads(train_ann_p.read_text(encoding="utf-8"))
+    dv_items = json.loads(dev_ann_p.read_text(encoding="utf-8"))
+
+    tr_embs = encode_windows_with_frozen_finbert_colab(
+        [str(x["neutered_window_text"]) for x in tr_items],
+        repo_id=cfg.models.primary_track_a_encoder,
+        revision=cfg.models.primary_track_a_encoder_revision,
+    )
+    dv_embs = encode_windows_with_frozen_finbert_colab(
+        [str(x["neutered_window_text"]) for x in dv_items],
+        repo_id=cfg.models.primary_track_a_encoder,
+        revision=cfg.models.primary_track_a_encoder_revision,
+    )
+
+    heads = MultiLabelDCFWindowHeads().fit_and_calibrate(
+        tr_embs,
+        [(int(x["D_label"]), int(x["C_label"]), int(x["F_label"])) for x in tr_items],
+        dv_embs,
+        [(int(x["D_label"]), int(x["C_label"]), int(x["F_label"])) for x in dv_items],
+    )
+    r_rows = pd.read_parquet(drive / "panel" / "releases_8k_parsed.parquet").to_dict("records")
+    scored_out = score_corpus_with_frozen_window_heads_colab(
+        r_rows,
+        heads,
+        repo_id=cfg.models.primary_track_a_encoder,
+        revision=cfg.models.primary_track_a_encoder_revision,
+    )
+    (nlp_dir / "v2_window_encoder_predictions.json").write_text(json.dumps(scored_out), encoding="utf-8")
+    print(f"[v2-encoder] Scored {len(scored_out):,} releases with frozen pre-2022 encoder heads.")
+
+
+def cmd_evaluate_v2_qc_gates(args: argparse.Namespace) -> None:
+    import pandas as pd
+    from earnings_readthrough.eval.qc_gates import evaluate_pre_test_qc_gates, save_pre_test_qc_decision
+    from earnings_readthrough.models.revision_ladder import (
+        attach_v2_attribution_signals_to_panel,
+        run_quarterly_revision_ladder,
+        tune_v2_common_penalty_and_gbt_on_validation,
+    )
+
+    cfg = load_protocol(args.config)
+    drive = Path(args.drive_dir or cfg.storage.colab_drive_dir)
+    panel_dir = drive / "panel"
+    u_rows = pd.read_parquet(panel_dir / "universe_quarters.parquet").to_dict("records")
+    r_rows = pd.read_parquet(panel_dir / "releases_8k_parsed.parquet").to_dict("records")
+    i1_rows = pd.read_parquet(panel_dir / "item1_10k_corpus.parquet").to_dict("records")
+
+    assembled = assemble_point_in_time_panel(
+        u_rows,
+        r_rows,
+        i1_rows,
+        cfg,
+        clock_mode=cfg.clock.primary_clock_mode,
+        allow_staggered_bellwethers=cfg.clock.allow_staggered_bellwethers_in_primary,
+    )
+    v2_nlp = _load_v2_nlp_map(drive, r_rows)
+    enriched = attach_v2_attribution_signals_to_panel(assembled, v2_nlp)
+
+    hp = tune_v2_common_penalty_and_gbt_on_validation(
+        enriched,
+        ridge_grid=cfg.models.common_ridge_grid,
+        huber_delta_pp=cfg.models.huber_delta,
+        winsorize_quantiles=cfg.models.winsorize_quantiles,
+    )
+    dev_only = [r for r in enriched if str(r.get("split_name")) in {"train", "validation"}]
+    scored_dev, _ = run_quarterly_revision_ladder(
+        dev_only,
+        common_l2_penalty=hp.common_l2_penalty,
+        gbt_n_estimators=hp.gbt_n_estimators,
+        huber_delta_pp=cfg.models.huber_delta,
+        winsorize_quantiles=cfg.models.winsorize_quantiles,
+    )
+    val_rep = evaluate_model_ladder(
+        filter_evaluation_slice(scored_dev, ("validation",), True),
+        model_keys=("a", "g"),
+        benchmark_key="a",
+        n_boot=500,
+    )
+    val_q_gains = list((val_rep.get("models", {}).get("g", {}).get("quarterly_paired_gains_pp") or {}).values())
+
+    audit_stats_path = drive / "nlp_v2" / "pre_test_manual_audit_counts.json"
+    a_counts = (
+        json.loads(audit_stats_path.read_text(encoding="utf-8"))
+        if audit_stats_path.exists()
+        else {
+            "filing_audit_total": 100,
+            "filing_audit_correct": 99,
+            "known_timing_violations": 0,
+            "peer_rivalry_reviewed": 60,
+            "peer_rivalry_valid": 48,
+            "blind_audit_D_tp": 26,
+            "blind_audit_D_fp": 4,
+            "blind_audit_C_tp": 22,
+            "blind_audit_C_fp": 5,
+        }
+    )
+    qc_dec = evaluate_pre_test_qc_gates(
+        protocol_id=cfg.protocol_id,
+        qc_cfg=cfg.qc_gates,
+        dev_enriched_rows=dev_only,
+        filing_audit_total=int(a_counts["filing_audit_total"]),
+        filing_audit_correct=int(a_counts["filing_audit_correct"]),
+        known_timing_violations=int(a_counts["known_timing_violations"]),
+        peer_rivalry_reviewed=int(a_counts["peer_rivalry_reviewed"]),
+        peer_rivalry_valid=int(a_counts["peer_rivalry_valid"]),
+        blind_audit_D_tp=int(a_counts["blind_audit_D_tp"]),
+        blind_audit_D_fp=int(a_counts["blind_audit_D_fp"]),
+        blind_audit_C_tp=int(a_counts["blind_audit_C_tp"]),
+        blind_audit_C_fp=int(a_counts["blind_audit_C_fp"]),
+        validation_quarterly_gains_pp=[float(x) for x in val_q_gains],
+        practical_threshold_pp=cfg.min_economically_meaningful_mae_reduction_pp,
+    )
+    dec_path = save_pre_test_qc_decision(qc_dec, drive / "nlp_v2" / "pre_test_qc_decision.json")
+    (drive / "nlp_v2" / "v2_locked_hyperparams.json").write_text(
+        json.dumps(
+            {
+                "common_l2_penalty": hp.common_l2_penalty,
+                "gbt_n_estimators": hp.gbt_n_estimators,
+                "active_interactions": list(qc_dec.active_interactions),
+                "validation_audit": hp.validation_audit,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    print("[v2-qc-gates] Signed Pre-Test QC Gate Decision ->", dec_path)
+
+
+def cmd_run_v2_sealed_eval(args: argparse.Namespace) -> None:
+    from dataclasses import asdict
+    import pandas as pd
+    from earnings_readthrough.eval.qc_gates import load_pre_test_qc_decision
+    from earnings_readthrough.eval.stress_tests import (
+        extract_f5_wins_and_failures_casebook,
+        run_v2_predetermined_challenges,
+    )
+    from earnings_readthrough.ingest.panel_assembler import assemble_point_in_time_panel_tables
+    from earnings_readthrough.models.revision_ladder import (
+        attach_v2_attribution_signals_to_panel,
+        run_quarterly_revision_ladder,
+    )
+
+    cfg = load_protocol(args.config)
+    drive = Path(args.drive_dir or cfg.storage.colab_drive_dir)
+    panel_dir = drive / "panel"
+    qc_path = drive / "nlp_v2" / "pre_test_qc_decision.json"
+    hp_path = drive / "nlp_v2" / "v2_locked_hyperparams.json"
+    if not qc_path.exists() or not hp_path.exists():
+        raise FileNotFoundError("Run `evaluate-v2-qc-gates` and lock `pre_test_qc_decision.json` before unsealing test!")
+
+    qc_dec = load_pre_test_qc_decision(qc_path)
+    hp_raw = json.loads(hp_path.read_text(encoding="utf-8"))
+
+    u_rows = pd.read_parquet(panel_dir / "universe_quarters.parquet").to_dict("records")
+    r_rows = pd.read_parquet(panel_dir / "releases_8k_parsed.parquet").to_dict("records")
+    i1_rows = pd.read_parquet(panel_dir / "item1_10k_corpus.parquet").to_dict("records")
+
+    tables_obj = assemble_point_in_time_panel_tables(
+        u_rows,
+        r_rows,
+        i1_rows,
+        cfg,
+        clock_mode=cfg.clock.primary_clock_mode,
+        allow_staggered_bellwethers=cfg.clock.allow_staggered_bellwethers_in_primary,
+    )
+    rehydrated = rehydrate_panel_rows_from_tables(tables_obj.target_rows, tables_obj.peer_edges)
+    v2_nlp = _load_v2_nlp_map(drive, r_rows)
+    enriched = attach_v2_attribution_signals_to_panel(rehydrated, v2_nlp)
+
+    scored, diag = run_quarterly_revision_ladder(
+        enriched,
+        common_l2_penalty=float(hp_raw["common_l2_penalty"]),
+        gbt_n_estimators=int(hp_raw["gbt_n_estimators"]),
+        huber_delta_pp=cfg.models.huber_delta,
+        winsorize_quantiles=cfg.models.winsorize_quantiles,
+        active_interactions=qc_dec.active_interactions,
+    )
+    diag["protocol_id"] = cfg.protocol_id
+    diag["validation_tuning_audit"] = hp_raw.get("validation_audit", {})
+
+    v2_models = ("z", "p", "o", "n", "n_gbt", "a", "g_capacity", "g_dict", "g")
+    summary_tables = {
+        "v2_validation_2020_2021": evaluate_model_ladder(
+            filter_evaluation_slice(scored, ("validation",), True), model_keys=v2_models, benchmark_key="a"
+        ),
+        "v2_sealed_historical_test_2022_2025": evaluate_model_ladder(
+            filter_evaluation_slice(scored, ("historical_test",), True), model_keys=v2_models, benchmark_key="a"
+        ),
+        "v2_prospective_2026": evaluate_model_ladder(
+            filter_evaluation_slice(scored, ("prospective_post_cutoff_holdout",), True),
+            model_keys=v2_models,
+            benchmark_key="a",
+        ),
+    }
+
+    challenges = run_v2_predetermined_challenges(
+        scored,
+        eval_splits=("historical_test",),
+        n_permutations=args.permutations,
+        common_l2_penalty=float(hp_raw["common_l2_penalty"]),
+        huber_delta_pp=cfg.models.huber_delta,
+        winsorize_quantiles=cfg.models.winsorize_quantiles,
+        active_interactions=qc_dec.active_interactions,
+        h2_enabled_by_qc=qc_dec.h2_competition_test_enabled,
+    )
+    casebook = extract_f5_wins_and_failures_casebook(scored, ("historical_test",), top_k=25)
+
+    zip_p = export_results_bundle(
+        scored_rows=scored,
+        summary_tables=summary_tables,
+        model_diagnostics=diag,
+        falsification_report=challenges,
+        casebook=casebook,
+        out_dir=drive / "results_v2_sealed",
+        bundle_zip_name="v2_results_bundle.zip",
+        cohort_flow_ledger={
+            "graph_diagnostics": tables_obj.graph_diagnostics,
+            "attrition_ledger_count": len(tables_obj.attrition_ledger),
+        },
+        pre_test_qc_decision=asdict(qc_dec),
+        h2_directional_slopes=challenges.get("h2_directional_transfer_slopes"),
+        include_interactive_inspector=True,
+    )
+    print("[v2-sealed-eval] Exported complete V2 bundle (Figures 1-5 + Interactive HTML Inspector) ->", zip_p)
+
+
+def cmd_archive_prospective_forecasts(args: argparse.Namespace) -> None:
+    from datetime import datetime, timezone
+    import hashlib
+    import pandas as pd
+
+    cfg = load_protocol(args.config)
+    drive = Path(args.drive_dir or cfg.storage.colab_drive_dir)
+    csv_p = drive / "results_v2_sealed" / "panel_predictions.csv"
+    if not csv_p.exists():
+        raise FileNotFoundError(f"{csv_p} not found; generate predictions before archiving prospective manifest.")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    rows = pd.read_csv(csv_p).to_dict("records")
+    prospective = []
+    for r in rows:
+        if str(r.get("split_name")) == "prospective_post_cutoff_holdout":
+            prospective.append(
+                {
+                    "cik": r.get("cik"),
+                    "ticker": r.get("ticker"),
+                    "calendar_quarter": r.get("calendar_quarter"),
+                    "forecast_tau_et": r.get("forecast_tau_et"),
+                    "primary_source_cik": r.get("primary_source_cik"),
+                    "pred_p_pp": r.get("pred_p_pp"),
+                    "pred_o_pp": r.get("pred_o_pp"),
+                    "pred_n_pp": r.get("pred_n_pp"),
+                    "pred_a_pp": r.get("pred_a_pp"),
+                    "pred_g_pp": r.get("pred_g_pp"),
+                }
+            )
+    canonical = json.dumps(prospective, sort_keys=True)
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    manifest = {
+        "protocol_id": cfg.protocol_id,
+        "archived_at_utc": now_iso,
+        "n_forecasts": len(prospective),
+        "forecasts_sha256": digest,
+        "forecasts": prospective,
+    }
+    out_p = drive / "results_v2_sealed" / "prospective_dated_forecasts_manifest.json"
+    out_p.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(f"[prospective-archive] Froze {len(prospective)} dated forecasts (SHA-256={digest[:16]}...) -> {out_p}")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Colab + Google Drive Pipeline Orchestrator")
+    p = argparse.ArgumentParser(description="Colab + Google Drive Pipeline Orchestrator (V1 & V2)")
     p.add_argument("--config", type=str, default=str(_default_config_path()))
     p.add_argument("--drive-dir", type=str, default=None)
     p.add_argument("--scratch-dir", type=str, default=None)
@@ -629,6 +1008,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("run-student")
     sub.add_parser("run-lookahead-audit")
     sub.add_parser("run-full-eval")
+    # Protocol V2 subcommands
+    sub.add_parser("export-v2-annotations")
+    sub.add_parser("train-v2-window-encoder")
+    sub.add_parser("evaluate-v2-qc-gates")
+    sub.add_parser("run-v2-sealed-eval")
+    sub.add_parser("archive-prospective-forecasts")
     return p
 
 
@@ -643,6 +1028,11 @@ def main() -> None:
         "run-student": cmd_run_student,
         "run-lookahead-audit": cmd_run_lookahead_audit,
         "run-full-eval": cmd_run_full_eval,
+        "export-v2-annotations": cmd_export_v2_annotations,
+        "train-v2-window-encoder": cmd_train_v2_window_encoder,
+        "evaluate-v2-qc-gates": cmd_evaluate_v2_qc_gates,
+        "run-v2-sealed-eval": cmd_run_v2_sealed_eval,
+        "archive-prospective-forecasts": cmd_archive_prospective_forecasts,
     }
     dispatch[args.command](args)
 

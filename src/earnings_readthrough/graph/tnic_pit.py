@@ -1,27 +1,35 @@
-"""Point-in-Time 10-K Item 1 Product-Market Competitor Graph (`OpenTNIC-PIT`).
+"""Point-in-Time 10-K Item 1 Product-Market Competitor Graph (`OpenTNIC-PIT` V1 & V2).
 
 Implements Hoberg & Phillips (2010, 2016) directly on SEC CIKs with strict temporal isolation:
-  1. Uses ONLY each firm's most recent Form 10-K filed on or before the cutoff `as_of_date`.
-  2. Strips English stopwords, SEC filing boilerplate, calendar terms, and U.S. geographic terms,
-     fitting TF-IDF vocabulary and document frequencies ONLY on the active `as_of_date` cross-section.
-  3. Calibrates the minimum cosine similarity threshold `tau_sim(as_of_date)` to match the exact
-     co-membership density of 3-digit SIC codes in that active cross-section (~2% pair density).
-  4. Outputs top-K excess-similarity weights normalized with light shrinkage plus Hoberg-Phillips
-     product-market concentration (`tnic_hhi`, `total_rivals`, `top_k_excess_sim_sum`) per firm.
-  5. Uses `scipy.sparse` CSR matrix multiplication automatically on Google Colab (~15 ms per
-     2,500-firm snapshot) while falling back seamlessly to an exact pure-Python inverted index
-     on zero-dependency local machines with 1e-12 numerical parity.
+  1. Uses ONLY each firm's most recent Form 10-K filed on or before `as_of_date`, enforcing an
+     explicit maximum freshness age (`max_10k_age_days = 548` / 18 months in V2).
+  2. Optionally strips corporate brand names and tickers alongside English stopwords, SEC filing
+     boilerplate, calendar terms, and geographic terms before fitting word unigram and bigram
+     (`ngram_max = 2`) TF-IDF strictly on the active `as_of_date` cross-section.
+  3. Supports both:
+     - `"same_sic2"` (V2 Primary): locks up to `top_k` (`5`) positive-cosine peers within the
+       same two-digit SIC group, excluding corporate-family duplicates and breaking ties by CIK.
+     - `"unconstrained_tnic"` (V1 / Generalization): calibrates `tau_sim(as_of_date)` to match
+       3-digit SIC co-membership pair density across all active firms.
+  4. Saves peer rank, shared top product unigrams/bigrams, and provides a blind 60-pair rivalry
+     audit exporter (`export_blind_peer_rivalry_sample`) for Pre-Test Quality Control Gate 2.
 """
 
 from __future__ import annotations
 
 from collections import Counter
+import csv
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 import math
+from pathlib import Path
+import random
 import re
 from typing import Any
 
+from earnings_readthrough.entity_neuterer import _strip_legal_suffixes, extract_self_aliases_and_patterns
+
+SENTENCE_SPLIT_FOR_BIGRAMS_RE = re.compile(r"[\.\!\?\n;:\(\)\[\]]+")
 TOKEN_RE = re.compile(r"\b[a-z][a-z\-]{2,24}\b")
 
 STOPWORDS_AND_SEC_BOILERPLATE = frozenset(
@@ -41,7 +49,7 @@ STOPWORDS_AND_SEC_BOILERPLATE = frozenset(
         "notes", "consolidated", "financial", "statements", "operations", "operating", "business",
         "results", "management", "board", "directors", "stock", "shares", "common", "preferred",
         "january", "february", "march", "april", "june", "july", "august", "september", "october",
-        "november", "december",
+        "november", "december", "contents", "index", "page", "see", "refer", "herein", "thereof",
         # Geographic terms (excluded per Hoberg & Phillips Note 2)
         "united", "states", "america", "american", "north", "south", "east", "west", "central",
         "international", "global", "foreign", "domestic", "california", "texas", "york", "florida",
@@ -58,6 +66,8 @@ class PeerEdge:
     raw_cosine: float
     excess_similarity: float
     normalized_weight: float
+    rank: int = 1
+    shared_top_terms: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -80,12 +90,49 @@ class PointInTimeGraphSnapshot:
     backend_used: str = "python_inverted_index"
 
 
-def tokenize_item1_product_words(text: str) -> Counter[str]:
+def anonymize_item1_company_identifiers(
+    text: str,
+    entity_name: str = "",
+    ticker: str = "",
+) -> str:
+    """Strip the registrant's own brand names and ticker symbol from 10-K Item 1 text."""
+    if not text or not (entity_name or ticker):
+        return text
+    pats, _ = extract_self_aliases_and_patterns(
+        entity_name=entity_name,
+        ticker=ticker,
+        header_sample=text[:2000],
+        include_ambiguous_self_root=False,
+    )
+    out = text
+    for pat in pats:
+        out = pat.sub(" ", out)
+    return out
+
+
+def tokenize_item1_product_words(text: str, ngram_max: int = 1) -> Counter[str]:
+    """Extract filtered product unigrams and optional within-clause bigrams (`ngram_max = 2`)."""
     counts: Counter[str] = Counter()
-    for m in TOKEN_RE.finditer(text.lower()):
-        tok = m.group(0).strip("-")
-        if len(tok) >= 3 and tok not in STOPWORDS_AND_SEC_BOILERPLATE:
-            counts[tok] += 1
+    if ngram_max <= 1:
+        for m in TOKEN_RE.finditer(text.lower()):
+            tok = m.group(0).strip("-")
+            if len(tok) >= 3 and tok not in STOPWORDS_AND_SEC_BOILERPLATE:
+                counts[tok] += 1
+        return counts
+
+    lower_txt = text.lower()
+    for clause in SENTENCE_SPLIT_FOR_BIGRAMS_RE.split(lower_txt):
+        if not clause:
+            continue
+        clause_toks: list[str] = []
+        for m in TOKEN_RE.finditer(clause):
+            tok = m.group(0).strip("-")
+            if len(tok) >= 3 and tok not in STOPWORDS_AND_SEC_BOILERPLATE:
+                counts[tok] += 1
+                clause_toks.append(tok)
+        if len(clause_toks) >= 2:
+            for k in range(len(clause_toks) - 1):
+                counts[f"{clause_toks[k]}_{clause_toks[k + 1]}"] += 1
     return counts
 
 
@@ -98,26 +145,27 @@ def compute_sic3_pair_density(sics: list[int]) -> float:
     same_pairs = sum(c * (c - 1) // 2 for c in buckets.values())
     total_pairs = n * (n - 1) // 2
     density = same_pairs / total_pairs if total_pairs > 0 else 0.0205
-    # Bound between 1.0% and 25% so small 5-sector subsets have meaningful thresholds
     return min(max(density, 0.01), 0.25)
 
 
 def extract_active_10k_fingerprint(
     item1_rows: list[dict[str, Any]],
     as_of_date: date,
+    max_10k_age_days: int | None = None,
 ) -> tuple[tuple[str, str], ...]:
-    """Return sorted `(cik, latest_filing_date)` fingerprint of active 10-Ks as of `as_of_date`.
-
-    Used to skip redundant TF-IDF graph rebuilds across adjacent months when zero firms in the
-    universe filed a new Form 10-K between two monthly cutoffs.
-    """
+    """Return sorted `(cik, latest_filing_date)` fingerprint of active 10-Ks as of `as_of_date`."""
     latest_fdate: dict[str, str] = {}
     cutoff_iso = as_of_date.isoformat()
+    min_iso = (
+        (as_of_date - timedelta(days=max_10k_age_days)).isoformat()
+        if max_10k_age_days is not None
+        else "0000-01-01"
+    )
     for row in item1_rows:
         fdate = str(row.get("filing_date") or "")
         txt = row.get("item1_text")
         cik = str(row.get("cik") or "")
-        if not (cik and fdate and txt) or fdate > cutoff_iso or len(txt) < 500:
+        if not (cik and fdate and txt) or fdate > cutoff_iso or fdate < min_iso or len(txt) < 500:
             continue
         prev = latest_fdate.get(cik)
         if prev is None or fdate >= prev:
@@ -186,12 +234,7 @@ def _compute_pair_sims_scipy_sparse(
 
 
 def compute_tnic_similarity_hhi(above_threshold_cosines: list[float]) -> float:
-    """Similarity-weighted Hoberg-Phillips TNIC Herfindahl concentration proxy in `(0, 1]`.
-
-    Includes self (`s_{ii} = 1.0`) alongside all above-threshold product rivals (`s_{ij} = cos_{ij}`)
-    so isolated monopolies evaluate to `1.0`, tight duopolies evaluate near `~0.50`, and dispersed
-    25-firm clusters evaluate near `~0.04` smoothly and monotonically.
-    """
+    """Similarity-weighted Hoberg-Phillips TNIC Herfindahl concentration proxy in `(0, 1]`."""
     if not above_threshold_cosines:
         return 1.0
     members = [1.0, *(c for c in above_threshold_cosines if c > 0.0)]
@@ -199,6 +242,30 @@ def compute_tnic_similarity_hhi(above_threshold_cosines: list[float]) -> float:
     if total <= 0.0:
         return 1.0
     return sum((m / total) ** 2 for m in members)
+
+
+def _corporate_family_root(entity_name: str) -> str:
+    if not entity_name:
+        return ""
+    toks = _strip_legal_suffixes(entity_name).lower().split()
+    return " ".join(toks[:2]) if len(toks) >= 2 else (toks[0] if toks else "")
+
+
+def _top_shared_terms(
+    vec_i: dict[int, float],
+    vec_j: dict[int, float],
+    id_to_term: list[str],
+    limit: int = 5,
+) -> tuple[str, ...]:
+    if len(vec_i) > len(vec_j):
+        vec_i, vec_j = vec_j, vec_i
+    contribs: list[tuple[float, str]] = []
+    for t_id, w_i in vec_i.items():
+        w_j = vec_j.get(t_id)
+        if w_j is not None:
+            contribs.append((w_i * w_j, id_to_term[t_id]))
+    contribs.sort(key=lambda x: x[0], reverse=True)
+    return tuple(t for _, t in contribs[:limit])
 
 
 def build_pit_competitor_graph(
@@ -210,30 +277,49 @@ def build_pit_competitor_graph(
     max_doc_freq_ratio: float = 0.50,
     weight_shrinkage_c0: float = 0.05,
     use_scipy_if_available: bool = True,
+    *,
+    max_10k_age_days: int | None = None,
+    ngram_max: int = 1,
+    peer_sic_scope: str = "unconstrained_tnic",  # "same_sic2" | "unconstrained_tnic"
+    anonymize_names: bool = False,
 ) -> PointInTimeGraphSnapshot:
     """Construct the OpenTNIC-PIT competitor network strictly from 10-Ks filed <= as_of_date."""
-    # 1. Keep only the latest 10-K per CIK filed strictly on or before as_of_date
-    latest_by_cik: dict[str, tuple[str, str]] = {}
+    latest_by_cik: dict[str, tuple[str, str, str, str]] = {}
     cutoff_iso = as_of_date.isoformat()
+    min_iso = (
+        (as_of_date - timedelta(days=max_10k_age_days)).isoformat()
+        if max_10k_age_days is not None
+        else "0000-01-01"
+    )
     for row in item1_rows:
         fdate = str(row.get("filing_date") or "")
         txt = row.get("item1_text")
         cik = str(row.get("cik") or "")
-        if not (cik and fdate and txt) or fdate > cutoff_iso:
+        if not (cik and fdate and txt) or fdate > cutoff_iso or fdate < min_iso:
             continue
         if len(txt) < 500:
             continue
         prev = latest_by_cik.get(cik)
         if prev is None or fdate >= prev[0]:
-            latest_by_cik[cik] = (fdate, str(txt))
+            latest_by_cik[cik] = (
+                fdate,
+                str(txt),
+                str(row.get("entity_name") or ""),
+                str(row.get("ticker") or ""),
+            )
 
     ciks = sorted(latest_by_cik.keys())
     n_firms = len(ciks)
-    if n_firms < 3:
+    if n_firms < 2 or (peer_sic_scope != "same_sic2" and n_firms < 3):
         return PointInTimeGraphSnapshot(cutoff_iso, n_firms, 0.0, 0.0, {}, {}, "empty")
 
-    # 2. Tokenize and compute cross-sectional document frequencies strictly as of as_of_date
-    raw_counters: list[Counter[str]] = [tokenize_item1_product_words(latest_by_cik[c][1]) for c in ciks]
+    family_roots: list[str] = [_corporate_family_root(latest_by_cik[c][2]) for c in ciks]
+    raw_counters: list[Counter[str]] = []
+    for c in ciks:
+        _, raw_txt, ename, tkr = latest_by_cik[c]
+        clean_txt = anonymize_item1_company_identifiers(raw_txt, ename, tkr) if anonymize_names else raw_txt
+        raw_counters.append(tokenize_item1_product_words(clean_txt, ngram_max=ngram_max))
+
     doc_freq: Counter[str] = Counter()
     for cnt in raw_counters:
         for term in cnt:
@@ -241,10 +327,8 @@ def build_pit_competitor_graph(
 
     eff_min_df = 1 if n_firms < 10 else min_doc_freq
     if n_firms < 20:
-        max_df = max(2, n_firms - 1)
+        max_df = n_firms
     elif n_firms < 500:
-        # In 5-sector subsets where one broad tech cluster can exceed 50% of active firms,
-        # avoid stripping core sector product vocabulary as corpus-wide stopwords.
         max_df = max(2, int(max(max_doc_freq_ratio, 0.80) * n_firms))
     else:
         max_df = max(2, int(max_doc_freq_ratio * n_firms))
@@ -254,7 +338,6 @@ def build_pit_competitor_graph(
         term_to_id[t]: math.log((1.0 + n_firms) / (1.0 + doc_freq[t])) + 1.0 for t in kept_terms
     }
 
-    # 3. Form L2-normalized sparse TF-IDF vectors keyed by integer term ID
     vectors: list[dict[int, float]] = []
     for cnt in raw_counters:
         vec: dict[int, float] = {}
@@ -272,7 +355,6 @@ def build_pit_competitor_graph(
                 vec[t_id] *= inv_norm
         vectors.append(vec)
 
-    # 4. Compute all positive unordered pairwise cosine similarities (SciPy fast-path or pure Python)
     pair_sims: dict[tuple[int, int], float] | None = None
     backend_used = "python_inverted_index"
     if use_scipy_if_available and n_firms >= 25:
@@ -282,32 +364,53 @@ def build_pit_competitor_graph(
     if pair_sims is None:
         pair_sims = _compute_pair_sims_python_inverted(vectors)
 
-    total_unordered = n_firms * (n_firms - 1) // 2
     sics = [sic_by_cik.get(c, 0) for c in ciks]
+    sic2s = [s // 100 for s in sics]
     target_density = compute_sic3_pair_density(sics)
-    keep_pairs_target = max(1, int(round(target_density * total_unordered)))
 
-    all_scores_desc = sorted(pair_sims.values(), reverse=True)
-    if len(all_scores_desc) >= keep_pairs_target:
-        tau_sim = all_scores_desc[keep_pairs_target - 1] * 0.9999
-    elif all_scores_desc:
-        tau_sim = all_scores_desc[-1] * 0.5
-    else:
+    if peer_sic_scope == "same_sic2":
+        # V2 Primary rule: positive cosine similarity strictly within the same 2-digit SIC group,
+        # excluding corporate-family duplicates, breaking ties deterministically by lower CIK!
         tau_sim = 0.0
+        adj: list[list[tuple[int, float, float]]] = [[] for _ in range(n_firms)]
+        for (i_idx, j_idx), sim in pair_sims.items():
+            if sim <= 0.0:
+                continue
+            if sic2s[i_idx] <= 0 or sic2s[i_idx] != sic2s[j_idx]:
+                continue
+            if family_roots[i_idx] and family_roots[i_idx] == family_roots[j_idx]:
+                continue
+            adj[i_idx].append((j_idx, sim, sim))
+            adj[j_idx].append((i_idx, sim, sim))
+    else:
+        total_unordered = n_firms * (n_firms - 1) // 2
+        keep_pairs_target = max(1, int(round(target_density * total_unordered)))
+        all_scores_desc = sorted(pair_sims.values(), reverse=True)
+        if len(all_scores_desc) >= keep_pairs_target:
+            tau_sim = all_scores_desc[keep_pairs_target - 1] * 0.9999
+        elif all_scores_desc:
+            tau_sim = all_scores_desc[-1] * 0.5
+        else:
+            tau_sim = 0.0
 
-    # 5. Assemble top-K neighbors & product-market concentration stats per target firm i
-    adj: list[list[tuple[int, float, float]]] = [[] for _ in range(n_firms)]
-    for (i_idx, j_idx), sim in pair_sims.items():
-        if sim > tau_sim:
-            exc = sim - tau_sim
-            adj[i_idx].append((j_idx, sim, exc))
-            adj[j_idx].append((i_idx, sim, exc))
+        adj = [[] for _ in range(n_firms)]
+        for (i_idx, j_idx), sim in pair_sims.items():
+            if sim > tau_sim:
+                if family_roots[i_idx] and family_roots[i_idx] == family_roots[j_idx]:
+                    continue
+                exc = sim - tau_sim
+                adj[i_idx].append((j_idx, sim, exc))
+                adj[j_idx].append((i_idx, sim, exc))
 
     peers_by_target: dict[str, tuple[PeerEdge, ...]] = {}
     stats_by_target: dict[str, TargetGraphStats] = {}
 
     for i_idx, cik_i in enumerate(ciks):
-        all_rivals = sorted(adj[i_idx], key=lambda x: (x[2], ciks[x[0]]), reverse=True)
+        if peer_sic_scope == "same_sic2":
+            # Highest cosine first; break ties by lower CIK!
+            all_rivals = sorted(adj[i_idx], key=lambda x: (-round(x[1], 12), ciks[x[0]]))
+        else:
+            all_rivals = sorted(adj[i_idx], key=lambda x: (x[2], ciks[x[0]]), reverse=True)
         hhi_val = compute_tnic_similarity_hhi([x[1] for x in all_rivals])
         nbrs = all_rivals[:top_k]
         top_k_exc_sum = sum(x[2] for x in nbrs)
@@ -328,8 +431,10 @@ def build_pit_competitor_graph(
                 raw_cosine=round(sim, 6),
                 excess_similarity=round(exc, 6),
                 normalized_weight=round(exc / denom, 6),
+                rank=rk,
+                shared_top_terms=_top_shared_terms(vectors[i_idx], vectors[j_idx], kept_terms, limit=5),
             )
-            for j_idx, sim, exc in nbrs
+            for rk, (j_idx, sim, exc) in enumerate(nbrs, start=1)
         )
         peers_by_target[cik_i] = edges
 
@@ -342,3 +447,95 @@ def build_pit_competitor_graph(
         stats_by_target=stats_by_target,
         backend_used=backend_used,
     )
+
+
+def export_blind_peer_rivalry_sample(
+    snapshot: PointInTimeGraphSnapshot,
+    item1_rows: list[dict[str, Any]],
+    sic_by_cik: dict[str, int],
+    out_csv_path: str | Path,
+    sample_size: int = 60,
+    seed: int = 42,
+) -> Path:
+    """Export a stratified, anonymized 60-pair development sample for Pre-Test QC Gate 2."""
+    latest_item1: dict[str, dict[str, Any]] = {}
+    for r in item1_rows:
+        cik = str(r.get("cik") or "")
+        fdt = str(r.get("filing_date") or "")
+        if cik and fdt <= snapshot.as_of_date and r.get("item1_text"):
+            prev = latest_item1.get(cik)
+            if prev is None or fdt >= str(prev.get("filing_date") or ""):
+                latest_item1[cik] = r
+
+    by_sic2: dict[int, list[tuple[str, PeerEdge]]] = {}
+    for t_cik, edges in sorted(snapshot.peers_by_target.items()):
+        sic2 = sic_by_cik.get(t_cik, 0) // 100
+        for ed in edges:
+            by_sic2.setdefault(sic2, []).append((t_cik, ed))
+
+    rng = random.Random(seed)
+    for bucket in by_sic2.values():
+        rng.shuffle(bucket)
+
+    picked: list[tuple[int, str, PeerEdge]] = []
+    sic2_keys = sorted(by_sic2.keys())
+    cursor = 0
+    while len(picked) < sample_size and sic2_keys:
+        progressed = False
+        for s2 in sic2_keys:
+            b = by_sic2[s2]
+            if cursor < len(b) and len(picked) < sample_size:
+                t_cik, ed = b[cursor]
+                picked.append((s2, t_cik, ed))
+                progressed = True
+        if not progressed:
+            break
+        cursor += 1
+
+    out_p = Path(out_csv_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = [
+        "blind_pair_id",
+        "as_of_date",
+        "sic2_group",
+        "peer_rank",
+        "cosine_similarity",
+        "shared_top_product_terms",
+        "firm_a_anonymized_item1_excerpt",
+        "firm_b_anonymized_item1_excerpt",
+        "human_shared_product_or_customer_market_0_1",
+        "supporting_passage",
+        "reviewer_notes",
+    ]
+    with out_p.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for idx, (s2, t_cik, ed) in enumerate(picked, start=1):
+            ra = latest_item1.get(t_cik, {})
+            rb = latest_item1.get(ed.peer_cik, {})
+            ex_a = anonymize_item1_company_identifiers(
+                str(ra.get("item1_text") or "")[:1400],
+                str(ra.get("entity_name") or ""),
+                str(ra.get("ticker") or ""),
+            )
+            ex_b = anonymize_item1_company_identifiers(
+                str(rb.get("item1_text") or "")[:1400],
+                str(rb.get("entity_name") or ""),
+                str(rb.get("ticker") or ""),
+            )
+            writer.writerow(
+                {
+                    "blind_pair_id": f"PAIR_{idx:03d}",
+                    "as_of_date": snapshot.as_of_date,
+                    "sic2_group": s2,
+                    "peer_rank": ed.rank,
+                    "cosine_similarity": ed.raw_cosine,
+                    "shared_top_product_terms": ", ".join(ed.shared_top_terms),
+                    "firm_a_anonymized_item1_excerpt": " ".join(ex_a.split()),
+                    "firm_b_anonymized_item1_excerpt": " ".join(ex_b.split()),
+                    "human_shared_product_or_customer_market_0_1": "",
+                    "supporting_passage": "",
+                    "reviewer_notes": "",
+                }
+            )
+    return out_p

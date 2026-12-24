@@ -990,3 +990,703 @@ def run_f6_lookahead_and_regime_audit(
         }
 
     return report
+
+
+# ==============================================================================
+# V2 PREDETERMINED CHALLENGES 01-03 (Proposal Page 9 & V2 Master Plan Phase 6)
+# ==============================================================================
+
+
+def _resolve_v2_source_key(row: dict[str, Any]) -> str:
+    acc = row.get("primary_source_8k_accession")
+    if acc:
+        return str(acc)
+    scik = row.get("primary_source_cik")
+    if scik:
+        return f"{scik}_{row.get('calendar_quarter', '')}"
+    return f"{row.get('cik', '')}_{row.get('calendar_quarter', '')}"
+
+
+def _resolve_v2_sic2(row: dict[str, Any]) -> int:
+    if row.get("sic2") is not None:
+        return int(row["sic2"])
+    if row.get("sic") is not None:
+        return int(row["sic"]) // 100
+    return 0
+
+
+def run_v2_challenge1_source_explanation_shuffle(
+    enriched_rows: list[dict[str, Any]],
+    eval_splits: tuple[str, ...] = ("historical_test",),
+    *,
+    n_permutations: int = 500,
+    seed: int = 42,
+    common_l2_penalty: float = 0.1,
+    huber_delta_pp: float = 5.0,
+    winsorize_quantiles: tuple[float, float] = (0.01, 0.99),
+    active_interactions: tuple[str, ...] = ("D", "C"),
+    min_warmup_quarters: int = 4,
+    min_train_rows: int = 12,
+) -> dict[str, Any]:
+    """Challenge 01: Joint `Model A & Model G` Within-`(SIC2, Quarter)` Source-Level Attribution Shuffle.
+
+    - Groups DISTINCT primary source releases strictly by `(sic2, calendar_quarter)` — NEVER merging
+      singleton or small cells across different industries or quarters!
+    - Reports exact `movable_source_fraction` and `movable_eval_target_fraction`.
+    - Permutes `(D_score, C_score, F_score, has_any_driver_evidence, has_offsetting_driver)` jointly
+      across distinct primary sources within each `(sic2, quarter)` cell, propagates each source's
+      swapped attribution vector to ALL targets sharing that source, and REFITS BOTH `Model A` and
+      `Model G` across all walk-forward quarters for `n_permutations` draws.
+    """
+    from earnings_readthrough.models.revision_ladder import (
+        A_FEATURE_NAMES,
+        TrainingFoldPreprocessor,
+        run_quarterly_revision_ladder,
+    )
+
+    t0 = time.monotonic()
+    if enriched_rows and "pred_g_pp" in enriched_rows[0] and "pred_a_pp" in enriched_rows[0]:
+        actual_scored = enriched_rows
+    else:
+        actual_scored, _ = run_quarterly_revision_ladder(
+            enriched_rows,
+            common_l2_penalty=common_l2_penalty,
+            huber_delta_pp=huber_delta_pp,
+            winsorize_quantiles=winsorize_quantiles,
+            active_interactions=active_interactions,
+            include_n_gbt=False,
+            min_warmup_quarters=min_warmup_quarters,
+            min_train_rows=min_train_rows,
+        )
+
+    eval_set = set(eval_splits)
+    eval_actual = filter_evaluation_slice(actual_scored, eval_splits, require_announced_peer=True)
+    if not eval_actual or not active_interactions:
+        return {"status": "empty_eval_slice_or_no_active_interactions"}
+
+    actual_rep = evaluate_model_ladder(
+        eval_actual, model_keys=("a", "g"), benchmark_key="a", n_boot=1000
+    )
+    actual_gain_g_vs_a = float(actual_rep["models"]["g"]["paired_mae_gain_vs_a_quarter_mean_pp"])
+
+    # 1. Index distinct primary sources across the entire panel strictly by (sic2, calendar_quarter)
+    src_to_uid: dict[str, int] = {}
+    uid_bundles: list[tuple[float, float, float, float, float]] = []
+    cell_to_uids: dict[tuple[int, str], list[int]] = {}
+    row_uid: list[int] = []
+
+    for r in actual_scored:
+        skey = _resolve_v2_source_key(r)
+        sic2 = _resolve_v2_sic2(r)
+        cq = str(r["calendar_quarter"])
+        # Partition distinct source IDs strictly within (sic2, cq) so cross-SIC2 mixing is impossible
+        scoped_key = f"{sic2}|{cq}|{skey}"
+        uid = src_to_uid.get(scoped_key)
+        if uid is None:
+            uid = len(uid_bundles)
+            src_to_uid[scoped_key] = uid
+            d_v = min(max(float(r.get("source_D_score", 0.0)), 0.0), 1.0)
+            c_v = min(max(float(r.get("source_C_score", 0.0)), 0.0), 1.0)
+            f_v = min(max(float(r.get("source_F_score", 0.0)), 0.0), 1.0)
+            ev_v = 1.0 if int(r.get("source_has_any_driver_evidence", int((d_v + c_v + f_v) > 0))) > 0 else 0.0
+            off_v = 1.0 if int(r.get("source_has_offsetting_driver", 0)) > 0 else 0.0
+            uid_bundles.append((d_v, c_v, f_v, ev_v, off_v))
+            cell_to_uids.setdefault((sic2, cq), []).append(uid)
+        row_uid.append(uid)
+
+    n_sources_total = len(uid_bundles)
+    movable_cells: list[list[int]] = [uids for uids in cell_to_uids.values() if len(uids) >= 2]
+    movable_uid_set = {u for grp in movable_cells for u in grp}
+    n_movable_sources = len(movable_uid_set)
+
+    in_eval_flags = [
+        (not r.get("is_warmup_quarter", False))
+        and (str(r.get("split_name")) in eval_set)
+        and (int(r.get("num_announced_tnic_peers", 0)) >= 1)
+        for r in actual_scored
+    ]
+    eval_row_indices = [idx for idx, flag in enumerate(in_eval_flags) if flag]
+    n_movable_eval_targets = sum(1 for idx in eval_row_indices if row_uid[idx] in movable_uid_set)
+
+    # 2. Precompute per-quarter walk-forward fold matrices (`x_a_base` and capped `src_s`) ONCE!
+    # In `A_FEATURE_NAMES`: indices 25..29 are (D_score, C_score, F_score, has_ev, has_off),
+    # while index 17 (`25 - 8`) is capped `source_s_pp`!
+    idx_src_s = A_FEATURE_NAMES.index("source_s_pp")
+    idx_d = A_FEATURE_NAMES.index("D_score")  # 25..29 contiguous block of 5 features
+    g_feature_names = A_FEATURE_NAMES + tuple(f"source_s_x_{lbl}" for lbl in active_interactions)
+    use_d_int = "D" in active_interactions
+    use_c_int = "C" in active_interactions
+
+    by_q_idx: dict[str, list[int]] = {}
+    for idx, r in enumerate(actual_scored):
+        by_q_idx.setdefault(str(r["calendar_quarter"]), []).append(idx)
+    ordered_qs = sorted(by_q_idx.keys())
+    warmup_qs = set(ordered_qs[:min_warmup_quarters])
+
+    # Precomputed fold structure: (cal_q, tr_indices, cur_eval_indices, x_a_tr_base, r_tr, s_tr, x_a_cur_base, r_cur_actual, s_cur)
+    pre_folds: list[dict[str, Any]] = []
+    seen_hist: list[int] = []
+
+    for cal_q in ordered_qs:
+        cur_idxs = by_q_idx[cal_q]
+        earliest_tau = min(str(actual_scored[i]["forecast_tau_et"])[:10] for i in cur_idxs)
+        is_warmup = cal_q in warmup_qs
+        elig_tr = [
+            hi
+            for hi in seen_hist
+            if str(actual_scored[hi]["target_earliest_reveal_et"])[:10] < earliest_tau
+        ]
+        cur_eval = [ci for ci in cur_idxs if in_eval_flags[ci]]
+        if (not is_warmup) and len(elig_tr) >= min_train_rows and cur_eval:
+            pre = TrainingFoldPreprocessor(
+                q_low=winsorize_quantiles[0], q_high=winsorize_quantiles[1]
+            ).fit([actual_scored[hi] for hi in elig_tr])
+            xa_tr = [
+                pre.build_model_vectors(actual_scored[hi], active_interactions=active_interactions)["a"]
+                for hi in elig_tr
+            ]
+            xa_cur = [
+                pre.build_model_vectors(actual_scored[ci], active_interactions=active_interactions)["a"]
+                for ci in cur_eval
+            ]
+            r_tr = [
+                float(
+                    actual_scored[hi].get(
+                        "r_target_revision_pp",
+                        float(actual_scored[hi]["y_target_pp"])
+                        - float(actual_scored[hi].get("b_target_pp", actual_scored[hi]["y_lag1_pp"])),
+                    )
+                )
+                for hi in elig_tr
+            ]
+            r_cur = [
+                float(actual_scored[ci]["y_target_pp"])
+                - float(actual_scored[ci].get("b_target_pp", actual_scored[ci]["y_lag1_pp"]))
+                for ci in cur_eval
+            ]
+            pre_folds.append(
+                {
+                    "cal_q": cal_q,
+                    "tr_uids": [row_uid[hi] for hi in elig_tr],
+                    "cur_uids": [row_uid[ci] for ci in cur_eval],
+                    "xa_tr": xa_tr,
+                    "xa_cur": xa_cur,
+                    "s_tr": [v[idx_src_s] for v in xa_tr],
+                    "s_cur": [v[idx_src_s] for v in xa_cur],
+                    "r_tr": r_tr,
+                    "r_cur": r_cur,
+                }
+            )
+        seen_hist.extend(cur_idxs)
+
+    rng = random.Random(seed)
+    null_gains: list[float] = []
+
+    if _np is not None and pre_folds:
+        # Fast NumPy vectorized joint refitting of BOTH Model A and Model G
+        base_bundles_np = _np.asarray(uid_bundles, dtype=_np.float64)  # (U, 5)
+        p_a = len(A_FEATURE_NAMES)
+        p_g = len(g_feature_names)
+        pen_a = _np.diag([0.0] + [common_l2_penalty] * p_a)
+        pen_g = _np.diag([0.0] + [common_l2_penalty] * p_g)
+        eye_a = 1e-10 * _np.eye(p_a + 1)
+        eye_g = 1e-10 * _np.eye(p_g + 1)
+
+        np_folds = []
+        for fd in pre_folds:
+            np_folds.append(
+                {
+                    "tr_u": _np.asarray(fd["tr_uids"], dtype=_np.int32),
+                    "cur_u": _np.asarray(fd["cur_uids"], dtype=_np.int32),
+                    "xa_tr": _np.asarray(fd["xa_tr"], dtype=_np.float64),
+                    "xa_cur": _np.asarray(fd["xa_cur"], dtype=_np.float64),
+                    "s_tr": _np.asarray(fd["s_tr"], dtype=_np.float64),
+                    "s_cur": _np.asarray(fd["s_cur"], dtype=_np.float64),
+                    "r_tr": _np.asarray(fd["r_tr"], dtype=_np.float64),
+                    "r_cur": _np.asarray(fd["r_cur"], dtype=_np.float64),
+                }
+            )
+
+        def _fit_predict_mean_huber_np(x_tr_m: Any, y_tr_v: Any, x_cur_m: Any, pen_m: Any, eye_m: Any) -> Any:
+            n_tr, p_dim = x_tr_m.shape
+            means = x_tr_m.mean(axis=0)
+            stds = x_tr_m.std(axis=0)
+            stds = _np.where(stds < 1e-8, 1.0, stds)
+            xs = (x_tr_m - means) / stds
+            design = _np.column_stack([_np.ones(n_tr), xs])
+            beta = _np.zeros(p_dim + 1, dtype=_np.float64)
+            beta[0] = float(_np.median(y_tr_v))
+            for _ in range(15):
+                resid = y_tr_v - design @ beta
+                abs_r = _np.abs(resid)
+                w = _np.where(abs_r <= huber_delta_pp, 1.0, huber_delta_pp / _np.maximum(abs_r, 1e-9))
+                xtw = design.T * w
+                lhs = (xtw @ design) / n_tr + pen_m + eye_m
+                rhs = (xtw @ y_tr_v) / n_tr
+                beta_new = _np.linalg.solve(lhs, rhs)
+                if float(_np.max(_np.abs(beta_new - beta))) < 1e-4:
+                    beta = beta_new
+                    break
+                beta = beta_new
+            x_cur_s = (x_cur_m - means) / stds
+            return beta[0] + x_cur_s @ beta[1:]
+
+        for _ in range(n_permutations):
+            perm_map = list(range(n_sources_total))
+            for grp in movable_cells:
+                shuf = grp[:]
+                rng.shuffle(shuf)
+                for orig_u, new_u in zip(grp, shuf):
+                    perm_map[orig_u] = new_u
+            p_arr = _np.asarray(perm_map, dtype=_np.int32)
+            shuf_b = base_bundles_np[p_arr]
+
+            q_diffs: list[float] = []
+            for nfd in np_folds:
+                xa_tr = nfd["xa_tr"].copy()
+                xa_cur = nfd["xa_cur"].copy()
+                b_tr = shuf_b[nfd["tr_u"]]
+                b_cur = shuf_b[nfd["cur_u"]]
+                xa_tr[:, idx_d : idx_d + 5] = b_tr
+                xa_cur[:, idx_d : idx_d + 5] = b_cur
+
+                extra_tr = []
+                extra_cur = []
+                if use_d_int:
+                    extra_tr.append(nfd["s_tr"] * b_tr[:, 0])
+                    extra_cur.append(nfd["s_cur"] * b_cur[:, 0])
+                if use_c_int:
+                    extra_tr.append(nfd["s_tr"] * b_tr[:, 1])
+                    extra_cur.append(nfd["s_cur"] * b_cur[:, 1])
+                xg_tr = _np.column_stack([xa_tr, *extra_tr])
+                xg_cur = _np.column_stack([xa_cur, *extra_cur])
+
+                rev_a = _fit_predict_mean_huber_np(xa_tr, nfd["r_tr"], xa_cur, pen_a, eye_a)
+                rev_g = _fit_predict_mean_huber_np(xg_tr, nfd["r_tr"], xg_cur, pen_g, eye_g)
+                err_a = _np.abs(nfd["r_cur"] - rev_a)
+                err_g = _np.abs(nfd["r_cur"] - rev_g)
+                q_diffs.append(float((err_a - err_g).mean()))
+
+            null_gains.append(sum(q_diffs) / len(q_diffs) if q_diffs else 0.0)
+        backend = "numpy_vectorized_joint_A_and_G"
+    else:
+        # Zero-dependency pure-Python joint refitting of BOTH Model A and Model G
+        for _ in range(n_permutations):
+            perm_map = list(range(n_sources_total))
+            for grp in movable_cells:
+                shuf = grp[:]
+                rng.shuffle(shuf)
+                for orig_u, new_u in zip(grp, shuf):
+                    perm_map[orig_u] = new_u
+
+            q_diffs = []
+            for fd in pre_folds:
+                xa_tr_p: list[list[float]] = []
+                xg_tr_p: list[list[float]] = []
+                for row_v, s_v, u_orig in zip(fd["xa_tr"], fd["s_tr"], fd["tr_uids"]):
+                    b_tup = uid_bundles[perm_map[u_orig]]
+                    ra = row_v[:]
+                    ra[idx_d : idx_d + 5] = list(b_tup)
+                    xa_tr_p.append(ra)
+                    rg = ra[:]
+                    if use_d_int:
+                        rg.append(s_v * b_tup[0])
+                    if use_c_int:
+                        rg.append(s_v * b_tup[1])
+                    xg_tr_p.append(rg)
+
+                xa_cur_p: list[list[float]] = []
+                xg_cur_p: list[list[float]] = []
+                for row_v, s_v, u_orig in zip(fd["xa_cur"], fd["s_cur"], fd["cur_uids"]):
+                    b_tup = uid_bundles[perm_map[u_orig]]
+                    ra = row_v[:]
+                    ra[idx_d : idx_d + 5] = list(b_tup)
+                    xa_cur_p.append(ra)
+                    rg = ra[:]
+                    if use_d_int:
+                        rg.append(s_v * b_tup[0])
+                    if use_c_int:
+                        rg.append(s_v * b_tup[1])
+                    xg_cur_p.append(rg)
+
+                mdl_a = RegularizedHuberModel(
+                    l2_penalty=common_l2_penalty,
+                    huber_delta=huber_delta_pp,
+                    max_iter=15,
+                    use_mean_loss_and_fixed_delta=True,
+                ).fit(xa_tr_p, fd["r_tr"], A_FEATURE_NAMES)
+                mdl_g = RegularizedHuberModel(
+                    l2_penalty=common_l2_penalty,
+                    huber_delta=huber_delta_pp,
+                    max_iter=15,
+                    use_mean_loss_and_fixed_delta=True,
+                ).fit(xg_tr_p, fd["r_tr"], g_feature_names)
+
+                rev_a = mdl_a.predict(xa_cur_p)
+                rev_g = mdl_g.predict(xg_cur_p)
+                qd = sum(
+                    abs(rc - ra_v) - abs(rc - rg_v)
+                    for rc, ra_v, rg_v in zip(fd["r_cur"], rev_a, rev_g)
+                ) / len(fd["r_cur"])
+                q_diffs.append(qd)
+
+            null_gains.append(sum(q_diffs) / len(q_diffs) if q_diffs else 0.0)
+        backend = "python_joint_A_and_G"
+
+    elapsed_s = round(time.monotonic() - t0, 3)
+    sorted_null = sorted(null_gains)
+    exceed_count = sum(1 for g in sorted_null if g >= actual_gain_g_vs_a)
+    fisher_p = (1.0 + exceed_count) / (1.0 + max(len(sorted_null), 1))
+    p95 = sorted_null[min(int(0.95 * len(sorted_null)), len(sorted_null) - 1)] if sorted_null else 0.0
+
+    return {
+        "challenge": "01_within_sic2_quarter_joint_A_and_G_source_shuffle",
+        "cross_sic2_cell_merging_allowed": False,
+        "n_permutations": n_permutations,
+        "backend": backend,
+        "elapsed_seconds": elapsed_s,
+        "n_distinct_sources_total": n_sources_total,
+        "n_movable_sources": n_movable_sources,
+        "movable_source_fraction": round(n_movable_sources / max(n_sources_total, 1), 4),
+        "n_eval_targets_total": len(eval_row_indices),
+        "n_movable_eval_targets": n_movable_eval_targets,
+        "movable_eval_target_fraction": round(n_movable_eval_targets / max(len(eval_row_indices), 1), 4),
+        "actual_g_vs_a_gain_pp": round(actual_gain_g_vs_a, 4),
+        "shuffled_null_mean_gain_pp": round(statistics.mean(sorted_null), 4) if sorted_null else 0.0,
+        "shuffled_null_std_pp": round(statistics.stdev(sorted_null), 4) if len(sorted_null) >= 2 else 0.0,
+        "shuffled_null_95th_pct_pp": round(p95, 4),
+        "exceeds_95th_percentile": bool(actual_gain_g_vs_a > p95),
+        "fisher_randomization_p_value": round(fisher_p, 4),
+        "null_gains_sample": [round(g, 4) for g in null_gains[:1000]],
+    }
+
+
+def run_v2_challenge2_nonlinear_and_capacity(
+    scored_rows: list[dict[str, Any]],
+    eval_splits: tuple[str, ...] = ("historical_test",),
+    n_boot: int = 2000,
+) -> dict[str, Any]:
+    """Challenge 02: Compare `Model G` against `Model A`, `Model N`, `N_GBT` (depth-3 boosted trees),
+    `G_capacity` (matched-DOF interaction control `s * length + s * has_evidence`), and `G_dict`.
+    """
+    sl = filter_evaluation_slice(scored_rows, eval_splits, require_announced_peer=True)
+    if not sl:
+        return {"status": "empty_eval_slice"}
+
+    comparisons: dict[str, Any] = {}
+    for bmk in ("a", "n", "n_gbt", "g_capacity", "g_dict"):
+        if f"pred_{bmk}_pp" not in sl[0] or "pred_g_pp" not in sl[0]:
+            continue
+        rep = evaluate_model_ladder(sl, model_keys=(bmk, "g"), benchmark_key=bmk, n_boot=n_boot)
+        g_d = rep["models"]["g"]
+        b_d = rep["models"][bmk]
+        comparisons[f"g_vs_{bmk}"] = {
+            f"{bmk}_quarter_equal_mae_pp": b_d["quarter_equal_mae_pp"],
+            "g_quarter_equal_mae_pp": g_d["quarter_equal_mae_pp"],
+            "paired_mae_gain_quarter_mean_pp": g_d[f"paired_mae_gain_vs_{bmk}_quarter_mean_pp"],
+            "circular_2q_boot_95ci_pp": g_d["circular_2q_boot_95ci_pp"],
+            "circular_4q_boot_95ci_pp": g_d["circular_4q_boot_95ci_pp"],
+            "qtz_panel_epa_t_stat": g_d["qtz_panel_epa_t_stat"],
+            "three_way_cluster_t_stat": g_d["three_way_cluster_t_stat"],
+            "positive_quarters_count": g_d["positive_quarters_count"],
+        }
+
+    return {
+        "challenge": "02_nonlinear_numerical_and_matched_capacity_controls",
+        "n_obs": len(sl),
+        "comparisons": comparisons,
+    }
+
+
+def run_v2_challenge3_episode_and_dominance_sensitivities(
+    scored_rows: list[dict[str, Any]],
+    eval_splits: tuple[str, ...] = ("historical_test",),
+    *,
+    common_l2_penalty: float = 0.1,
+    huber_delta_pp: float = 5.0,
+    winsorize_quantiles: tuple[float, float] = (0.01, 0.99),
+    active_interactions: tuple[str, ...] = ("D", "C"),
+    min_warmup_quarters: int = 4,
+    min_train_rows: int = 8,
+    n_boot: int = 1000,
+) -> dict[str, Any]:
+    """Challenge 03: Episode Dominance, Bellwether Source Concentration, Recast & Lead-Time Sensitivities.
+
+    Evaluates:
+      1. `leave_one_year_out` (held-out year drop),
+      2. `leave_one_sic2_out` (both eval drop AND true out-of-SIC2 refitted `A` & `G` zero-shot LOSO),
+      3. `remove_most_reused_source` (drops most reused `primary_source_cik` overall and top-1 per SIC2),
+      4. `exclude_recast_denominators` (drops target or source rows with recast prior-year revenue),
+      5. `plus_2_business_days_lead_time` (requires target reveal strictly after `tau + 2 EDGAR business days`, refitted),
+      6. `growth_vs_surprise_sign_split` (concordant vs. divergent growth-vs-surprise signs, e.g., Delta Q2 2024).
+    """
+    from datetime import date as _date
+    from earnings_readthrough.models.revision_ladder import run_quarterly_revision_ladder
+    from earnings_readthrough.pit_clock import next_edgar_business_day
+
+    sl = filter_evaluation_slice(scored_rows, eval_splits, require_announced_peer=True)
+    if not sl:
+        return {"status": "empty_eval_slice"}
+    total_eval_n = len(sl)
+
+    def _score_sub(sub_rows: list[dict[str, Any]]) -> dict[str, Any]:
+        if not sub_rows:
+            return {"n_obs": 0, "coverage_retained_fraction": 0.0}
+        rep = evaluate_model_ladder(sub_rows, model_keys=("n", "a", "g"), benchmark_key="a", n_boot=n_boot)
+        gd = rep["models"]["g"]
+        ad = rep["models"]["a"]
+        nd = rep["models"]["n"]
+        return {
+            "n_obs": len(sub_rows),
+            "n_quarters": rep["n_quarters"],
+            "coverage_retained_fraction": round(len(sub_rows) / max(total_eval_n, 1), 4),
+            "n_mae_pp": nd["quarter_equal_mae_pp"],
+            "a_mae_pp": ad["quarter_equal_mae_pp"],
+            "g_mae_pp": gd["quarter_equal_mae_pp"],
+            "g_vs_a_gain_pp": gd["paired_mae_gain_vs_a_quarter_mean_pp"],
+            "circular_2q_boot_95ci_pp": gd["circular_2q_boot_95ci_pp"],
+            "positive_quarters_count": gd["positive_quarters_count"],
+        }
+
+    # 1. Leave-One-Year-Out
+    years = sorted({str(r["calendar_quarter"])[:4] for r in sl})
+    loyo: dict[str, Any] = {}
+    for yr in years:
+        rem = [r for r in sl if not str(r["calendar_quarter"]).startswith(yr)]
+        loyo[f"drop_{yr}"] = _score_sub(rem)
+
+    # 2. Leave-One-SIC2-Out (eval drop + TRUE out-of-SIC2 refitted A & G)
+    sic2_list = sorted({_resolve_v2_sic2(r) for r in sl})
+    drop_sic2: dict[str, Any] = {}
+    within_sic2: dict[str, Any] = {}
+    true_loso_sic2: dict[str, Any] = {}
+    eval_set = set(eval_splits)
+
+    for s2 in sic2_list:
+        within_sic2[f"sic_{s2}"] = _score_sub([r for r in sl if _resolve_v2_sic2(r) == s2])
+        drop_sic2[f"drop_sic_{s2}"] = _score_sub([r for r in sl if _resolve_v2_sic2(r) != s2])
+
+        # True out-of-SIC2 refit: train ONLY on SIC2 != s2, evaluate zero-shot on SIC2 == s2
+        by_q_all: dict[str, list[dict[str, Any]]] = {}
+        for r in scored_rows:
+            by_q_all.setdefault(str(r["calendar_quarter"]), []).append(r)
+        o_qs = sorted(by_q_all.keys())
+        w_qs = set(o_qs[:min_warmup_quarters])
+        other_hist: list[dict[str, Any]] = []
+        loso_scored_s2: list[dict[str, Any]] = []
+
+        from earnings_readthrough.models.revision_ladder import A_FEATURE_NAMES, TrainingFoldPreprocessor
+
+        g_fnames = A_FEATURE_NAMES + tuple(f"source_s_x_{lbl}" for lbl in active_interactions)
+        for cq in o_qs:
+            c_rows = by_q_all[cq]
+            e_tau = min(str(x["forecast_tau_et"])[:10] for x in c_rows)
+            tr_other = [
+                hr
+                for hr in other_hist
+                if str(hr["target_earliest_reveal_et"])[:10] < e_tau
+            ]
+            c_target_s2 = [
+                cr
+                for cr in c_rows
+                if (cq not in w_qs)
+                and str(cr.get("split_name")) in eval_set
+                and int(cr.get("num_announced_tnic_peers", 0)) >= 1
+                and _resolve_v2_sic2(cr) == s2
+            ]
+            if c_target_s2 and len(tr_other) >= min_train_rows:
+                pre = TrainingFoldPreprocessor(
+                    q_low=winsorize_quantiles[0], q_high=winsorize_quantiles[1]
+                ).fit(tr_other)
+                tr_v = [pre.build_model_vectors(hr, active_interactions=active_interactions) for hr in tr_other]
+                r_tr = [
+                    float(
+                        hr.get(
+                            "r_target_revision_pp",
+                            float(hr["y_target_pp"]) - float(hr.get("b_target_pp", hr["y_lag1_pp"])),
+                        )
+                    )
+                    for hr in tr_other
+                ]
+                cur_v = [pre.build_model_vectors(cr, active_interactions=active_interactions) for cr in c_target_s2]
+                ma = RegularizedHuberModel(
+                    l2_penalty=common_l2_penalty,
+                    huber_delta=huber_delta_pp,
+                    use_mean_loss_and_fixed_delta=True,
+                ).fit([v["a"] for v in tr_v], r_tr, A_FEATURE_NAMES)
+                mg = RegularizedHuberModel(
+                    l2_penalty=common_l2_penalty,
+                    huber_delta=huber_delta_pp,
+                    use_mean_loss_and_fixed_delta=True,
+                ).fit([v["g"] for v in tr_v], r_tr, g_fnames)
+                ra_l, rg_l = ma.predict([v["a"] for v in cur_v]), mg.predict([v["g"] for v in cur_v])
+                for cr, ra_val, rg_val in zip(c_target_s2, ra_l, rg_l):
+                    rc = dict(cr)
+                    bv = float(cr.get("b_target_pp", cr["y_lag1_pp"]))
+                    rc["pred_a_pp"] = round(bv + ra_val, 4)
+                    rc["pred_g_pp"] = round(bv + rg_val, 4)
+                    loso_scored_s2.append(rc)
+            for cr in c_rows:
+                if _resolve_v2_sic2(cr) != s2:
+                    other_hist.append(cr)
+        true_loso_sic2[f"zero_shot_on_sic_{s2}"] = _score_sub(loso_scored_s2)
+
+    # 3. Remove Most Reused Source Company (overall & top-1 per SIC2)
+    src_freq: dict[str, int] = {}
+    src_freq_by_s2: dict[int, dict[str, int]] = {}
+    for r in sl:
+        scik = str(r.get("primary_source_cik") or _resolve_v2_source_key(r))
+        s2 = _resolve_v2_sic2(r)
+        src_freq[scik] = src_freq.get(scik, 0) + 1
+        b_s2 = src_freq_by_s2.setdefault(s2, {})
+        b_s2[scik] = b_s2.get(scik, 0) + 1
+
+    top_global_source = max(src_freq.items(), key=lambda kv: (kv[1], kv[0]))[0] if src_freq else ""
+    top_per_sic2_sources = {
+        max(b.items(), key=lambda kv: (kv[1], kv[0]))[0] for b in src_freq_by_s2.values() if b
+    }
+
+    no_top1_global = [
+        r for r in sl if str(r.get("primary_source_cik") or _resolve_v2_source_key(r)) != top_global_source
+    ]
+    no_top1_per_sic2 = [
+        r for r in sl if str(r.get("primary_source_cik") or _resolve_v2_source_key(r)) not in top_per_sic2_sources
+    ]
+
+    # 4. Exclude Recast / Discontinued-Operations Denominators
+    no_recasts = [
+        r
+        for r in sl
+        if int(r.get("is_recast_denominator", 0)) == 0
+        and int(r.get("primary_source_is_recast", 0)) == 0
+        and int(r.get("has_discontinued_ops_tag", 0)) == 0
+    ]
+
+    # 5. +2 Additional EDGAR Business Days Lead-Time Sensitivity (refitted on surviving panel)
+    plus_2bd_pool: list[dict[str, Any]] = []
+    for r in scored_rows:
+        try:
+            tau_d = _date.fromisoformat(str(r["forecast_tau_et"])[:10])
+            rev_d = _date.fromisoformat(str(r["target_earliest_reveal_et"])[:10])
+            tau_plus_2bd = next_edgar_business_day(tau_d, 2)
+            if rev_d > tau_plus_2bd:
+                rc = dict(r)
+                rc["forecast_tau_et"] = f"{tau_plus_2bd.isoformat()}T23:59:59-05:00"
+                plus_2bd_pool.append(rc)
+        except Exception:
+            continue
+
+    if plus_2bd_pool:
+        rescored_2bd, _ = run_quarterly_revision_ladder(
+            plus_2bd_pool,
+            common_l2_penalty=common_l2_penalty,
+            huber_delta_pp=huber_delta_pp,
+            winsorize_quantiles=winsorize_quantiles,
+            active_interactions=active_interactions,
+            include_n_gbt=False,
+            min_warmup_quarters=min_warmup_quarters,
+            min_train_rows=min_train_rows,
+        )
+        sl_2bd = filter_evaluation_slice(rescored_2bd, eval_splits, require_announced_peer=True)
+    else:
+        sl_2bd = []
+
+    # 6. Reported Growth vs. Surprise Sign-Divergence Split (e.g., Delta Q2 2024: +6.93% YoY vs -0.82 pp surprise)
+    def _is_sign_divergent(row: dict[str, Any]) -> bool:
+        if "primary_source_sign_mismatch" in row:
+            return int(row["primary_source_sign_mismatch"]) == 1
+        g_yoy = float(row.get("primary_source_yoy_pp", 0.0))
+        s_pp = float(row.get("primary_source_surprise_pp", 0.0))
+        return (g_yoy > 0.0 and s_pp < 0.0) or (g_yoy < 0.0 and s_pp > 0.0)
+
+    sign_divergent = [r for r in sl if _is_sign_divergent(r)]
+    sign_concordant = [r for r in sl if not _is_sign_divergent(r)]
+
+    return {
+        "challenge": "03_episode_dominance_recast_leadtime_and_sign_divergence",
+        "baseline_full_eval": _score_sub(sl),
+        "leave_one_year_out": loyo,
+        "within_sic2": within_sic2,
+        "leave_one_sic2_out": drop_sic2,
+        "true_out_of_sic2_refitted_loso": true_loso_sic2,
+        "remove_most_reused_source": {
+            "most_reused_global_source_cik": top_global_source,
+            "most_reused_global_source_target_count": src_freq.get(top_global_source, 0),
+            "drop_global_top1_source": _score_sub(no_top1_global),
+            "drop_top1_source_per_sic2": _score_sub(no_top1_per_sic2),
+        },
+        "exclude_recast_denominators": _score_sub(no_recasts),
+        "plus_2_business_days_lead_time_refitted": _score_sub(sl_2bd),
+        "growth_vs_surprise_sign_split": {
+            "sign_concordant_growth_and_surprise": _score_sub(sign_concordant),
+            "sign_divergent_growth_vs_surprise": _score_sub(sign_divergent),
+        },
+    }
+
+
+def run_v2_predetermined_challenges(
+    scored_rows: list[dict[str, Any]],
+    eval_splits: tuple[str, ...] = ("historical_test",),
+    *,
+    n_permutations: int = 500,
+    common_l2_penalty: float = 0.1,
+    huber_delta_pp: float = 5.0,
+    winsorize_quantiles: tuple[float, float] = (0.01, 0.99),
+    active_interactions: tuple[str, ...] = ("D", "C"),
+    h2_enabled_by_qc: bool = True,
+    min_warmup_quarters: int = 4,
+    min_train_rows: int = 12,
+) -> dict[str, Any]:
+    """Run all three V2 Predetermined Challenges (`01`, `02`, `03`), H2 directional slopes, and headline criteria."""
+    from earnings_readthrough.eval.h2_slopes import evaluate_h2_directional_transfer_slopes
+    from earnings_readthrough.eval.metrics import evaluate_v2_headline_decision_criteria
+
+    sl = filter_evaluation_slice(scored_rows, eval_splits, require_announced_peer=True)
+    ladder_vs_a = evaluate_model_ladder(
+        sl,
+        model_keys=("z", "p", "o", "n", "n_gbt", "a", "g_capacity", "g_dict", "g"),
+        benchmark_key="a",
+        n_boot=5000,
+    )
+    c1 = run_v2_challenge1_source_explanation_shuffle(
+        scored_rows,
+        eval_splits=eval_splits,
+        n_permutations=n_permutations,
+        common_l2_penalty=common_l2_penalty,
+        huber_delta_pp=huber_delta_pp,
+        winsorize_quantiles=winsorize_quantiles,
+        active_interactions=active_interactions,
+        min_warmup_quarters=min_warmup_quarters,
+        min_train_rows=min_train_rows,
+    )
+    c2 = run_v2_challenge2_nonlinear_and_capacity(scored_rows, eval_splits=eval_splits)
+    c3 = run_v2_challenge3_episode_and_dominance_sensitivities(
+        scored_rows,
+        eval_splits=eval_splits,
+        common_l2_penalty=common_l2_penalty,
+        huber_delta_pp=huber_delta_pp,
+        winsorize_quantiles=winsorize_quantiles,
+        active_interactions=active_interactions,
+        min_warmup_quarters=min_warmup_quarters,
+        min_train_rows=max(8, min_train_rows // 2),
+    )
+    h2 = evaluate_h2_directional_transfer_slopes(
+        scored_rows,
+        common_l2_penalty=common_l2_penalty,
+        huber_delta_pp=huber_delta_pp,
+        winsorize_quantiles=winsorize_quantiles,
+        active_interactions=active_interactions,
+        eval_splits=eval_splits,
+        h2_enabled_by_qc=h2_enabled_by_qc,
+        min_warmup_quarters=min_warmup_quarters,
+        min_train_rows=min_train_rows,
+    )
+    headline = evaluate_v2_headline_decision_criteria(ladder_vs_a, c1)
+    return {
+        "ladder_vs_additive_benchmark": ladder_vs_a,
+        "headline_decision_criteria": headline,
+        "challenge_01_source_explanation_shuffle": c1,
+        "challenge_02_nonlinear_and_capacity": c2,
+        "challenge_03_episode_and_dominance": c3,
+        "h2_directional_transfer_slopes": h2,
+    }

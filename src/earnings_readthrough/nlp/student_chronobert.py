@@ -30,6 +30,7 @@ import random
 from typing import Any
 
 from earnings_readthrough.deacs_schema import DEACS_CHANNELS
+from earnings_readthrough.nlp.window_segmenter import build_release_evidence_windows
 
 
 def compute_per_channel_class_weights(
@@ -254,20 +255,39 @@ def train_and_infer_rolling_chronobert_colab(
             return torch.amp.autocast("cuda", dtype=torch.bfloat16)
         return nullcontext()
 
-    def _prepare_items(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _prepare_items(records: list[dict[str, Any]], include_labels: bool = True) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         for r in records:
             txt = str(r[text_col])
-            dirs = [int(r[f"{c}_dir"]) + 1 for c in DEACS_CHANNELS]
-            proms = [float(r[f"{c}_prom"]) for c in DEACS_CHANNELS]
-            net_tone = max(min(sum(int(r[f"{c}_dir"]) for c in DEACS_CHANNELS) / 3.0, 1.0), -1.0)
+            # Extract self-contained eligible sales windows directly from the document's own prose
+            # (ZERO reliance on `verified_quotes_json` from the 32B teacher at inference time!)
+            wins = build_release_evidence_windows(
+                str(r.get("clean_narrative") or txt),
+                accession_number=str(r["accession_number"]),
+                mask_numbers=use_neutered_input,
+            )
+            elig_spans = [
+                (w.neutered_window_text if use_neutered_input and w.neutered_window_text else w.center_sentence)
+                for w in wins
+                if w.is_eligible_sales_window
+            ]
+            self_span_txt = " ".join(elig_spans[:3]).strip()
+
+            if include_labels:
+                dirs = [int(r[f"{c}_dir"]) + 1 for c in DEACS_CHANNELS]
+                proms = [float(r[f"{c}_prom"]) for c in DEACS_CHANNELS]
+                net_tone = max(min(sum(int(r[f"{c}_dir"]) for c in DEACS_CHANNELS) / 3.0, 1.0), -1.0)
+            else:
+                dirs = [1] * len(DEACS_CHANNELS)
+                proms = [0.0] * len(DEACS_CHANNELS)
+                net_tone = 0.0
             items.append(
                 {
                     "accession_number": str(r["accession_number"]),
                     "cik": str(r["cik"]),
                     "text": txt,
                     "char_len": min(len(txt), max_length * 5),
-                    "quotes_json": str(r.get("verified_quotes_json") or "{}"),
+                    "self_span_text": self_span_txt,
                     "dirs": dirs,
                     "proms": proms,
                     "tone": net_tone,
@@ -317,7 +337,7 @@ def train_and_infer_rolling_chronobert_colab(
             return {
                 "accession_numbers": [b["accession_number"] for b in batch],
                 "ciks": [b["cik"] for b in batch],
-                "quotes_jsons": [b["quotes_json"] for b in batch],
+                "self_span_texts": [b["self_span_text"] for b in batch],
                 "input_ids": enc["input_ids"],
                 "attention_mask": enc["attention_mask"],
                 "dirs": torch.tensor([b["dirs"] for b in batch], dtype=torch.long),
@@ -326,10 +346,20 @@ def train_and_infer_rolling_chronobert_colab(
             }
 
         train_rows = train_df.sort_values("filing_date").to_dict("records")
-        n_cal = max(min(int(0.12 * len(train_rows)), 600), 1)
-        fit_items = _prepare_items(train_rows[:-n_cal] if len(train_rows) > 20 else train_rows)
-        cal_items = _prepare_items(train_rows[-n_cal:])
-        infer_items = _prepare_items(infer_df.to_dict("records"))
+        # Enforce CIK-disjoint calibration holdout so firm boilerplate never overlaps fit vs calibration!
+        distinct_tr_ciks = sorted({str(r["cik"]) for r in train_rows})
+        n_cal_ciks = max(1, int(round(0.15 * len(distinct_tr_ciks)))) if len(distinct_tr_ciks) >= 6 else 0
+        cal_cik_set = set(distinct_tr_ciks[-n_cal_ciks:]) if n_cal_ciks > 0 else set()
+        if cal_cik_set:
+            fit_raw = [r for r in train_rows if str(r["cik"]) not in cal_cik_set]
+            cal_raw = [r for r in train_rows if str(r["cik"]) in cal_cik_set]
+        else:
+            n_cal = max(min(int(0.12 * len(train_rows)), 600), 1)
+            fit_raw = train_rows[:-n_cal] if len(train_rows) > 20 else train_rows
+            cal_raw = train_rows[-n_cal:]
+        fit_items = _prepare_items(fit_raw, include_labels=True)
+        cal_items = _prepare_items(cal_raw, include_labels=True)
+        infer_items = _prepare_items(infer_df.to_dict("records"), include_labels=False)
 
         # Per-channel smoothed inverse-frequency class weights computed strictly on fit_items
         ch_weights_py = compute_per_channel_class_weights(
@@ -434,11 +464,10 @@ def train_and_infer_rolling_chronobert_colab(
 
                     quote_texts: list[str] = []
                     has_q_flags: list[bool] = []
-                    for qj in ib["quotes_jsons"]:
-                        qmap = json.loads(qj)
-                        joined_q = " ".join(str(v) for v in qmap.values()).strip()
-                        has_q_flags.append(bool(joined_q))
-                        quote_texts.append(joined_q if joined_q else "no driver cited")
+                    for sp_txt in ib["self_span_texts"]:
+                        clean_sp = str(sp_txt or "").strip()
+                        has_q_flags.append(bool(clean_sp))
+                        quote_texts.append(clean_sp if clean_sp else "no driver cited")
                     q_enc = tokenizer(
                         quote_texts, padding=True, truncation=True, max_length=384, return_tensors="pt"
                     ).to(device)

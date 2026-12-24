@@ -25,8 +25,9 @@ from typing import Any
 from earnings_readthrough.edgar_client import DEFAULT_USER_AGENT
 from earnings_readthrough.entity_neuterer import build_universe_gazetteer
 from earnings_readthrough.ex99_parser import (
+    ParsedReleaseBundle,
     parse_complete_8k_release,
-    select_earnings_exhibit_filename,
+    rank_candidate_earnings_exhibits,
 )
 from earnings_readthrough.ingest.item1_parser import extract_10k_item1_from_html
 
@@ -260,36 +261,63 @@ async def fetch_8k_releases_async(
                     raw_8k, _ = await _fetch_url_text(session, f"{base_url}/{pdoc}", limiter)
 
                 idx_txt, idx_status = await _fetch_url_text(session, f"{base_url}/index.json", limiter)
+                ranked_exhibits: list[str] = []
                 if idx_status == "http_transient_error":
                     fetch_status = "http_transient_error"
-                    ex99_fname = None
                 elif idx_txt is None:
                     fetch_status = idx_status
-                    ex99_fname = None
                 else:
                     try:
-                        ex99_fname = select_earnings_exhibit_filename(json.loads(idx_txt), pdoc)
-                        fetch_status = "ok" if ex99_fname else "no_ex99_in_index"
+                        ranked_exhibits = rank_candidate_earnings_exhibits(json.loads(idx_txt), pdoc)
+                        fetch_status = "ok" if (ranked_exhibits or raw_8k) else "no_ex99_in_index"
                     except json.JSONDecodeError:
-                        ex99_fname = None
                         fetch_status = "bad_index_json"
 
-                raw_ex99: str | None = None
-                if ex99_fname:
-                    raw_ex99, ex_status = await _fetch_url_text(session, f"{base_url}/{ex99_fname}", limiter)
+                ex99_fname: str | None = None
+                parsed: ParsedReleaseBundle | None = None
+                fallback_parsed: tuple[str | None, ParsedReleaseBundle] | None = None
+
+                # Screen top candidate EX-99 exhibits in order so a call notice / cover sheet in EX-99.1
+                # automatically falls through to EX-99.2 if EX-99.2 holds the actual 3-month GAAP tables!
+                for cand_fname in ranked_exhibits[:3]:
+                    raw_cand, ex_status = await _fetch_url_text(session, f"{base_url}/{cand_fname}", limiter)
                     if ex_status == "http_transient_error":
                         fetch_status = "http_transient_error"
-                    elif raw_ex99 is None:
-                        fetch_status = ex_status
+                        break
+                    if raw_cand is None:
+                        continue
+                    cand_parsed = parse_complete_8k_release(
+                        raw_cand,
+                        period_end=anchor_pe,
+                        raw_8k_html=raw_8k,
+                        entity_name=str(row.get("entity_name") or ""),
+                        ticker=str(row.get("ticker") or ""),
+                        peer_gazetteer=peer_gazetteer,
+                    )
+                    if cand_parsed.release_kind == "full_results_release":
+                        ex99_fname = cand_fname
+                        parsed = cand_parsed
+                        break
+                    if fallback_parsed is None:
+                        fallback_parsed = (cand_fname, cand_parsed)
 
-                parsed = parse_complete_8k_release(
-                    raw_ex99,
-                    period_end=anchor_pe,
-                    raw_8k_html=raw_8k,
-                    entity_name=str(row.get("entity_name") or ""),
-                    ticker=str(row.get("ticker") or ""),
-                    peer_gazetteer=peer_gazetteer,
-                )
+                if parsed is None:
+                    if fallback_parsed is not None:
+                        ex99_fname, parsed = fallback_parsed
+                    else:
+                        # Last-resort check: some filers embed the release directly inside primary_document 8-K
+                        parsed = parse_complete_8k_release(
+                            raw_8k,
+                            period_end=anchor_pe,
+                            raw_8k_html=raw_8k,
+                            entity_name=str(row.get("entity_name") or ""),
+                            ticker=str(row.get("ticker") or ""),
+                            peer_gazetteer=peer_gazetteer,
+                        )
+                        if parsed.release_kind == "full_results_release":
+                            ex99_fname = pdoc or None
+                            fetch_status = "ok"
+
                 trev = parsed.table_revenue
                 g_ext = parsed.guidance
 
@@ -304,6 +332,8 @@ async def fetch_8k_releases_async(
                     "acceptance_et": str(row["acceptance_et"]),
                     "report_date": row.get("report_date"),
                     "fetch_status": fetch_status,
+                    "release_kind": parsed.release_kind,
+                    "commentary_basis_differs_from_gaap": parsed.commentary_basis_differs_from_gaap,
                     "item202_issue_date": parsed.item202_issue_date.isoformat() if parsed.item202_issue_date else None,
                     "ex99_filename": ex99_fname,
                     "ex99_sha256": parsed.ex99_sha256,
@@ -311,6 +341,8 @@ async def fetch_8k_releases_async(
                     "ex99_table_revenue_usd": trev.current_3m_revenue_usd if trev else None,
                     "ex99_table_prior_usd": trev.prior_year_3m_revenue_usd if trev else None,
                     "ex99_table_yoy_pp": trev.yoy_growth_pp if trev else None,
+                    "ex99_has_explicit_3m_header": trev.has_explicit_3m_header if trev else False,
+                    "ex99_quarantine_reason": trev.quarantine_reason if trev else None,
                     "organic_or_cc_growth_pp": parsed.organic_or_cc_growth_pp,
                     "guidance_basis": g_ext.basis if g_ext else None,
                     "guidance_low": g_ext.low if g_ext else None,

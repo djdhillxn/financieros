@@ -1,6 +1,6 @@
-"""As-First-Reported Point-in-Time XBRL Consolidated Quarterly Revenue Engine.
+"""As-First-Reported Point-in-Time XBRL Revenue Engine & Dual-Vintage Recast Reconciler.
 
-Addresses four empirical SEC `companyfacts` pitfalls:
+Addresses five empirical SEC `companyfacts` and financial-vintage pitfalls:
   1. Never reads the SEC `"frame"` attribute (which attaches to later comparative filings
      and leaks discontinued-operations restatements).
   2. Applies `filed <= as_of_date` strictly and selects `argmin(filed)` per (start, end)
@@ -8,8 +8,12 @@ Addresses four empirical SEC `companyfacts` pitfalls:
   3. Handles the 2018 ASC 606 US-GAAP concept break via a deterministic concept waterfall,
      preferring comparative prior-year values reported inside the *same* original filing
      accession (`accn`) so YoY growth is measured on an identical accounting basis.
-  4. Derives standalone Q4 3-month revenue via `FY (350-380d) - Q3_9M_YTD (255-290d)`
-     with exact fiscal-year `start` alignment when 10-K filings omit a 3-month Q4 fact.
+  4. Preserves BOTH the same-release comparative prior-year amount AND the originally filed
+     prior-year amount (`orig_filed_prior_year_usd`), flagging `is_recast_denominator = True`
+     and `recast_wedge_pp` whenever discontinued operations or accounting recasts shift the
+     prior-year denominator by > `recast_flag_threshold_pct` (e.g., Terex Q3 2019's 9.84 pp shift).
+  5. Detects discontinued-operations XBRL concepts so unaligned Q4 `FY - 9M_YTD` derivations
+     cannot silently corrupt outcomes without reconciling against the first-release 3-month table.
 """
 
 from __future__ import annotations
@@ -26,6 +30,13 @@ DEFAULT_REVENUE_CONCEPTS: tuple[str, ...] = (
     "SalesRevenueGoodsNet",
     "OperatingRevenues",
     "SalesRevenueServicesNet",
+)
+
+DISCONTINUED_OPS_CONCEPTS: tuple[str, ...] = (
+    "IncomeLossFromDiscontinuedOperationsNetOfTax",
+    "IncomeLossFromDiscontinuedOperationsNetOfTaxAttributableToReportingEntity",
+    "DiscontinuedOperationIncomeLossFromDiscontinuedOperationBeforeIncomeTax",
+    "DisposalGroupIncludingDiscontinuedOperationRevenue",
 )
 
 VALID_PERIODIC_FORMS = frozenset({"10-Q", "10-K", "10-Q/A", "10-K/A"})
@@ -60,11 +71,56 @@ class QuarterlyRevenueRecord:
     prior_year_revenue_usd: float | None = None
     prior_year_basis: str | None = None  # "same_accession_comparative" | "prior_year_first_reported"
     yoy_growth_pp: float | None = None
+    orig_filed_prior_year_usd: float | None = None
+    orig_vintage_yoy_growth_pp: float | None = None
+    is_recast_denominator: bool = False
+    recast_wedge_pp: float | None = None
+    has_discontinued_ops_tag: bool = False
+
+
+@dataclass(frozen=True)
+class FirstReleaseReconciliationResult:
+    """Authoritative outcome/feature revenue reconciliation between first-release EX-99 and XBRL."""
+
+    valid: bool
+    quarantine_reason: str | None
+    source_used: str  # "ex99_reconciled_with_xbrl" | "ex99_3m_authoritative" | "xbrl_same_accession"
+    current_3m_revenue_usd: float | None
+    prior_year_3m_revenue_usd: float | None
+    yoy_growth_pp: float | None
+    orig_filed_prior_year_usd: float | None
+    is_recast_denominator: bool
+    recast_wedge_pp: float | None
+    dollar_diff_pct: float | None
+    yoy_diff_pp: float | None
 
 
 def _is_original_form(form: str) -> int:
     """Sort helper: prefer original 10-Q / 10-K (0) over amended /A (1) on identical filing date."""
     return 1 if form.endswith("/A") else 0
+
+
+def _extract_discontinued_ops_accessions(
+    us_gaap: dict[str, Any],
+    as_of_date: date | None = None,
+) -> set[str]:
+    """Identify filing accessions that report non-zero discontinued-operations line items."""
+    flagged: set[str] = set()
+    for d_concept in DISCONTINUED_OPS_CONCEPTS:
+        c_obj = us_gaap.get(d_concept)
+        if not c_obj:
+            continue
+        for row in c_obj.get("units", {}).get("USD", []):
+            filed_s = row.get("filed")
+            val = row.get("val")
+            accn = str(row.get("accn") or "")
+            if not (filed_s and accn) or val is None:
+                continue
+            if as_of_date is not None and date.fromisoformat(filed_s) > as_of_date:
+                continue
+            if abs(float(val)) > 0.0:
+                flagged.add(accn)
+    return flagged
 
 
 def extract_quarterly_revenues(
@@ -75,9 +131,11 @@ def extract_quarterly_revenues(
     q_retail_16wk: tuple[int, int] = (106, 118),
     q3_ytd_duration: tuple[int, int] = (255, 290),
     fy_duration: tuple[int, int] = (350, 380),
+    recast_flag_threshold_pct: float = 1.0,
 ) -> list[QuarterlyRevenueRecord]:
-    """Extract point-in-time as-first-reported quarterly consolidated revenues and YoY growth."""
+    """Extract point-in-time as-first-reported quarterly consolidated revenues, YoY growth, and recast flags."""
     us_gaap = companyfacts.get("facts", {}).get("us-gaap", {})
+    disc_ops_accns = _extract_discontinued_ops_accessions(us_gaap, as_of_date=as_of_date)
     raw_facts: list[RawSpanFact] = []
 
     for rank, concept in enumerate(concepts_priority):
@@ -119,19 +177,16 @@ def extract_quarterly_revenues(
     if not raw_facts:
         return []
 
-    # Index facts by accession for same-filing comparative prior-year lookup
     by_accn_concept: dict[tuple[str, str], list[RawSpanFact]] = {}
     for f in raw_facts:
         by_accn_concept.setdefault((f.accn, f.concept), []).append(f)
 
-    # Group by (start, end) and select argmin(filed), breaking ties by original form then concept_rank
     earliest_by_span: dict[tuple[date, date], RawSpanFact] = {}
     for f in sorted(raw_facts, key=lambda x: (x.filed, _is_original_form(x.form), x.concept_rank)):
         key = (f.start, f.end)
         if key not in earliest_by_span:
             earliest_by_span[key] = f
 
-    # Separate standalone quarterly spans, 9-month YTD spans, and full-year FY spans
     q_spans: dict[date, tuple[RawSpanFact, str]] = {}
     ytd9_by_start: dict[date, list[RawSpanFact]] = {}
     fy_spans: list[RawSpanFact] = []
@@ -149,7 +204,6 @@ def extract_quarterly_revenues(
         elif fy_duration[0] <= d <= fy_duration[1]:
             fy_spans.append(f)
 
-    # Build initial quarterly map keyed by period_end
     quarter_records: dict[date, QuarterlyRevenueRecord] = {}
     for end_d, (f, deriv) in q_spans.items():
         fp_hint = f.fp if f.fp in {"Q1", "Q2", "Q3", "Q4"} else "Q?"
@@ -164,10 +218,9 @@ def extract_quarterly_revenues(
             source_accn=f.accn,
             concept=f.concept,
             derivation=deriv,
+            has_discontinued_ops_tag=(f.accn in disc_ops_accns),
         )
 
-    # Derive missing Q4 standalone quarters via FY (12M) - Q3 (9M YTD) sharing identical FY start
-    # Also store FY -> Q3_YTD pairings for same-basis comparative Q4 YoY computation
     derived_q4_meta: dict[date, tuple[RawSpanFact, RawSpanFact]] = {}
     for fy in sorted(fy_spans, key=lambda x: (x.end, x.filed)):
         if fy.end in quarter_records:
@@ -175,7 +228,6 @@ def extract_quarterly_revenues(
         candidates_9m = ytd9_by_start.get(fy.start, [])
         if not candidates_9m:
             continue
-        # Pick earliest-filed 9M YTD whose end precedes FY.end by 75..118 days
         valid_9m = [
             y for y in candidates_9m if q_duration[0] <= (fy.end - y.end).days <= q_retail_16wk[1]
         ]
@@ -183,7 +235,7 @@ def extract_quarterly_revenues(
             continue
         valid_9m.sort(key=lambda x: (x.filed, abs(x.concept_rank - fy.concept_rank)))
         y9 = valid_9m[0]
-        q4_start = y9.end  # Approximate boundary; exact Q4 days = (fy.end - y9.end).days
+        q4_start = y9.end
         q4_days = (fy.end - y9.end).days
         q4_val = fy.val - y9.val
         if q4_val <= 0:
@@ -200,10 +252,10 @@ def extract_quarterly_revenues(
             source_accn=fy.accn,
             concept=fy.concept,
             derivation="derived_fy_minus_9m_ytd",
+            has_discontinued_ops_tag=(fy.accn in disc_ops_accns or y9.accn in disc_ops_accns),
         )
         derived_q4_meta[fy.end] = (fy, y9)
 
-    # Second pass: resolve prior-year comparative revenue & YoY growth (pp)
     sorted_ends = sorted(quarter_records.keys())
     final_records: list[QuarterlyRevenueRecord] = []
 
@@ -212,8 +264,20 @@ def extract_quarterly_revenues(
         prior_val: float | None = None
         prior_basis: str | None = None
 
+        # Always look up the originally reported q-4 revenue strictly filed <= rec.first_filed_date
+        hist_candidates = [
+            quarter_records[pe]
+            for pe in sorted_ends
+            if 350 <= (rec.period_end - pe).days <= 378
+            and quarter_records[pe].first_filed_date <= rec.first_filed_date
+            and quarter_records[pe].revenue_usd > 0
+        ]
+        orig_prior_val: float | None = None
+        if hist_candidates:
+            hist_candidates.sort(key=lambda r: abs((rec.period_end - r.period_end).days - 365))
+            orig_prior_val = hist_candidates[0].revenue_usd
+
         if rec.derivation in {"standalone_3m", "retail_16wk"}:
-            # 1) Look inside the exact same original filing accession for the comparative prior-year 3M span
             same_accn_facts = by_accn_concept.get((rec.source_accn, rec.concept), [])
             comp_matches = [
                 sf
@@ -228,7 +292,6 @@ def extract_quarterly_revenues(
                 prior_basis = "same_accession_comparative"
 
         elif rec.derivation == "derived_fy_minus_9m_ytd" and end_d in derived_q4_meta:
-            # Look inside the FY 10-K accession for comparative prior FY, and Q3 10-Q accession for comparative prior 9M YTD
             fy_f, y9_f = derived_q4_meta[end_d]
             fy_comps = [
                 sf
@@ -247,23 +310,32 @@ def extract_quarterly_revenues(
                     prior_val = cand_q4_prior
                     prior_basis = "same_accession_comparative"
 
-        # 2) Fallback: match prior-year quarter from as-first-reported historical series (strictly filed <= rec.first_filed_date)
-        if prior_val is None:
-            hist_candidates = [
-                quarter_records[pe]
-                for pe in sorted_ends
-                if 350 <= (rec.period_end - pe).days <= 378
-                and quarter_records[pe].first_filed_date <= rec.first_filed_date
-                and quarter_records[pe].revenue_usd > 0
-            ]
-            if hist_candidates:
-                hist_candidates.sort(key=lambda r: abs((rec.period_end - r.period_end).days - 365))
-                prior_val = hist_candidates[0].revenue_usd
-                prior_basis = "prior_year_first_reported"
+        if prior_val is None and orig_prior_val is not None:
+            prior_val = orig_prior_val
+            prior_basis = "prior_year_first_reported"
 
-        yoy_pp = None
+        yoy_pp: float | None = None
         if prior_val is not None and prior_val > 0:
             yoy_pp = round(100.0 * (rec.revenue_usd - prior_val) / prior_val, 4)
+
+        orig_yoy_pp: float | None = None
+        if orig_prior_val is not None and orig_prior_val > 0:
+            orig_yoy_pp = round(100.0 * (rec.revenue_usd - orig_prior_val) / orig_prior_val, 4)
+
+        is_recast = False
+        recast_wedge: float | None = None
+        if (
+            prior_basis == "same_accession_comparative"
+            and prior_val is not None
+            and orig_prior_val is not None
+            and orig_prior_val > 0
+            and yoy_pp is not None
+            and orig_yoy_pp is not None
+        ):
+            pct_shift = 100.0 * abs(prior_val - orig_prior_val) / orig_prior_val
+            recast_wedge = round(yoy_pp - orig_yoy_pp, 4)
+            if pct_shift > recast_flag_threshold_pct:
+                is_recast = True
 
         final_records.append(
             QuarterlyRevenueRecord(
@@ -280,7 +352,200 @@ def extract_quarterly_revenues(
                 prior_year_revenue_usd=prior_val,
                 prior_year_basis=prior_basis,
                 yoy_growth_pp=yoy_pp,
+                orig_filed_prior_year_usd=orig_prior_val,
+                orig_vintage_yoy_growth_pp=orig_yoy_pp,
+                is_recast_denominator=is_recast,
+                recast_wedge_pp=recast_wedge,
+                has_discontinued_ops_tag=rec.has_discontinued_ops_tag,
             )
         )
 
     return final_records
+
+
+def reconcile_first_release_and_xbrl(
+    *,
+    fiscal_quarter_hint: str,
+    ex99_current_usd: float | None,
+    ex99_prior_usd: float | None,
+    ex99_has_explicit_3m_header: bool = True,
+    ex99_quarantine_reason: str | None = None,
+    xbrl_current_usd: float | None = None,
+    xbrl_prior_usd: float | None = None,
+    xbrl_yoy_pp: float | None = None,
+    xbrl_derivation: str = "standalone_3m",
+    xbrl_orig_prior_usd: float | None = None,
+    xbrl_has_discontinued_ops: bool = False,
+    require_q4_3m_table: bool = True,
+    max_dollar_diff_pct: float = 0.50,
+    max_yoy_diff_pp: float = 0.25,
+    recast_flag_threshold_pct: float = 1.00,
+) -> FirstReleaseReconciliationResult:
+    """Reconcile first-release EX-99 3-month GAAP comparative figures against first-filed XBRL.
+
+    Follows the V2 Data Contract:
+      - Both current and prior-year comparative revenue come from the first full results release
+        when available and clean, cross-checked against XBRL.
+      - Never allows an unaligned Q4 `FY - 9M_YTD` XBRL subtraction with discontinued operations
+        to override a clean 3-month Q4 table or slip through unflagged.
+      - Flags `is_recast_denominator` and computes `recast_wedge_pp` relative to `xbrl_orig_prior_usd`.
+    """
+    if ex99_quarantine_reason:
+        return FirstReleaseReconciliationResult(
+            False, ex99_quarantine_reason, "quarantined", None, None, None, xbrl_orig_prior_usd, False, None, None, None
+        )
+
+    has_clean_ex99 = (
+        ex99_current_usd is not None
+        and ex99_current_usd > 0
+        and ex99_prior_usd is not None
+        and ex99_prior_usd > 0
+    )
+
+    if fiscal_quarter_hint == "Q4" and require_q4_3m_table:
+        if has_clean_ex99 and not ex99_has_explicit_3m_header:
+            return FirstReleaseReconciliationResult(
+                False,
+                "q4_table_lacks_explicit_3m_header",
+                "quarantined",
+                None,
+                None,
+                None,
+                xbrl_orig_prior_usd,
+                False,
+                None,
+                None,
+                None,
+            )
+
+    def _compute_recast(cur_v: float, pri_v: float) -> tuple[float, bool, float | None]:
+        yoy_v = round(100.0 * (cur_v - pri_v) / pri_v, 4)
+        is_rec = False
+        wedge_v: float | None = None
+        if xbrl_orig_prior_usd is not None and xbrl_orig_prior_usd > 0:
+            orig_yoy = round(100.0 * (cur_v - xbrl_orig_prior_usd) / xbrl_orig_prior_usd, 4)
+            wedge_v = round(yoy_v - orig_yoy, 4)
+            if 100.0 * abs(pri_v - xbrl_orig_prior_usd) / xbrl_orig_prior_usd > recast_flag_threshold_pct:
+                is_rec = True
+        return yoy_v, is_rec, wedge_v
+
+    if has_clean_ex99:
+        assert ex99_current_usd is not None and ex99_prior_usd is not None
+        ex99_yoy, is_rec, wedge_v = _compute_recast(ex99_current_usd, ex99_prior_usd)
+
+        if xbrl_current_usd is not None and xbrl_current_usd > 0:
+            d_diff_pct = round(100.0 * abs(ex99_current_usd - xbrl_current_usd) / xbrl_current_usd, 4)
+            y_diff_pp = round(abs(ex99_yoy - xbrl_yoy_pp), 4) if xbrl_yoy_pp is not None else None
+
+            if d_diff_pct <= max_dollar_diff_pct and (y_diff_pp is None or y_diff_pp <= max_yoy_diff_pp):
+                return FirstReleaseReconciliationResult(
+                    True,
+                    None,
+                    "ex99_reconciled_with_xbrl",
+                    ex99_current_usd,
+                    ex99_prior_usd,
+                    ex99_yoy,
+                    xbrl_orig_prior_usd,
+                    is_rec,
+                    wedge_v,
+                    d_diff_pct,
+                    y_diff_pp,
+                )
+
+            # If Q4 XBRL was derived via FY - 9M_YTD and has discontinued ops (or recast prior year),
+            # FY (10-K) and 9M (Q3 10-Q) sit on misaligned bases while EX-99 3M table is same-basis!
+            if xbrl_derivation == "derived_fy_minus_9m_ytd" and (xbrl_has_discontinued_ops or is_rec):
+                return FirstReleaseReconciliationResult(
+                    True,
+                    None,
+                    "ex99_3m_authoritative_q4_disc_ops",
+                    ex99_current_usd,
+                    ex99_prior_usd,
+                    ex99_yoy,
+                    xbrl_orig_prior_usd,
+                    True,
+                    wedge_v,
+                    d_diff_pct,
+                    y_diff_pp,
+                )
+
+            return FirstReleaseReconciliationResult(
+                False,
+                f"unreconciled_ex99_vs_xbrl_dollar_{d_diff_pct:.2f}pct_yoy_{(y_diff_pp or 0.0):.2f}pp",
+                "quarantined",
+                None,
+                None,
+                None,
+                xbrl_orig_prior_usd,
+                is_rec,
+                wedge_v,
+                d_diff_pct,
+                y_diff_pp,
+            )
+
+        return FirstReleaseReconciliationResult(
+            True,
+            None,
+            "ex99_3m_authoritative",
+            ex99_current_usd,
+            ex99_prior_usd,
+            ex99_yoy,
+            xbrl_orig_prior_usd,
+            is_rec,
+            wedge_v,
+            None,
+            None,
+        )
+
+    # Fallback when EX-99 table is unavailable: only permit XBRL if non-Q4 (or Q4 3M not required)
+    # and NOT an unverified Q4 discontinued-ops FY - 9M_YTD subtraction!
+    if fiscal_quarter_hint == "Q4" and require_q4_3m_table and xbrl_derivation == "derived_fy_minus_9m_ytd":
+        if xbrl_has_discontinued_ops:
+            return FirstReleaseReconciliationResult(
+                False,
+                "q4_disc_ops_fy_minus_9m_without_ex99_3m_table",
+                "quarantined",
+                None,
+                None,
+                None,
+                xbrl_orig_prior_usd,
+                False,
+                None,
+                None,
+                None,
+            )
+
+    if (
+        xbrl_current_usd is not None
+        and xbrl_current_usd > 0
+        and xbrl_prior_usd is not None
+        and xbrl_prior_usd > 0
+    ):
+        x_yoy, is_rec, wedge_v = _compute_recast(xbrl_current_usd, xbrl_prior_usd)
+        return FirstReleaseReconciliationResult(
+            True,
+            None,
+            "xbrl_same_accession",
+            xbrl_current_usd,
+            xbrl_prior_usd,
+            x_yoy,
+            xbrl_orig_prior_usd,
+            is_rec,
+            wedge_v,
+            None,
+            None,
+        )
+
+    return FirstReleaseReconciliationResult(
+        False,
+        "missing_consolidated_3m_revenue",
+        "quarantined",
+        None,
+        None,
+        None,
+        xbrl_orig_prior_usd,
+        False,
+        None,
+        None,
+        None,
+    )
