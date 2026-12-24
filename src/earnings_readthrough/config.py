@@ -58,6 +58,10 @@ class QCGatesConfig:
     min_quarter_coverage_fraction: float = 0.75
     min_positive_estimation_sources_per_driver: int = 50
 
+    @property
+    def min_valid_peer_rivalry_fraction(self) -> float:
+        return self.min_peer_rivalry_valid_pairs / max(self.peer_rivalry_sample_size, 1)
+
 
 @dataclass(frozen=True)
 class ModelsConfig:
@@ -75,6 +79,7 @@ class ModelsConfig:
     use_fixed_huber_delta_pp: bool = False
     winsorize_quantiles: tuple[float, float] = (0.01, 0.99)
     common_ridge_grid: tuple[float, ...] = (0.001, 0.01, 0.1, 1.0)
+    gbt_iter_grid: tuple[int, ...] = (25, 50, 100)
     primary_track_a_encoder: str = "yiyanghkust/finbert-pretrain"
     primary_track_a_encoder_revision: str = "5b0dae1"
     secondary_track_a_chronobert: str = "manelalab/chrono-bert-v1-20201231"
@@ -338,6 +343,7 @@ def load_protocol(path: str | Path) -> ProtocolConfig:
         use_fixed_huber_delta_pp=bool(models_raw.get("use_fixed_huber_delta_pp", False)),
         winsorize_quantiles=(float(wq[0]), float(wq[1])),
         common_ridge_grid=tuple(float(x) for x in models_raw.get("common_ridge_grid", [0.001, 0.01, 0.1, 1.0])),
+        gbt_iter_grid=tuple(int(x) for x in models_raw.get("gbt_iter_grid", [25, 50, 100])),
         primary_track_a_encoder=str(models_raw.get("primary_track_a_encoder", "yiyanghkust/finbert-pretrain")),
         primary_track_a_encoder_revision=str(models_raw.get("primary_track_a_encoder_revision", "5b0dae1")),
         secondary_track_a_chronobert=str(

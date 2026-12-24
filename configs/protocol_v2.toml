@@ -107,6 +107,7 @@ huber_delta = 5.0
 use_fixed_huber_delta_pp = true
 winsorize_quantiles = [0.01, 0.99]
 common_ridge_grid = [0.001, 0.01, 0.1, 1.0]
+gbt_iter_grid = [25, 50, 100]
 decay_half_life_days = 14.0
 primary_track_a_encoder = "yiyanghkust/finbert-pretrain"
 primary_track_a_encoder_revision = "5b0dae1"

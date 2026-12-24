@@ -1041,6 +1041,8 @@ def run_v2_challenge1_source_explanation_shuffle(
     from earnings_readthrough.models.revision_ladder import (
         A_FEATURE_NAMES,
         TrainingFoldPreprocessor,
+        compute_quarter_end_training_cutoff_et,
+        is_training_row_revealed_by_quarter_freeze,
         run_quarterly_revision_ladder,
     )
 
@@ -1129,12 +1131,15 @@ def run_v2_challenge1_source_explanation_shuffle(
 
     for cal_q in ordered_qs:
         cur_idxs = by_q_idx[cal_q]
-        earliest_tau = min(str(actual_scored[i]["forecast_tau_et"])[:10] for i in cur_idxs)
+        cur_q_rows = [actual_scored[i] for i in cur_idxs]
+        freeze_cutoff_et, earliest_tau_et = compute_quarter_end_training_cutoff_et(cal_q, cur_q_rows)
         is_warmup = cal_q in warmup_qs
         elig_tr = [
             hi
             for hi in seen_hist
-            if str(actual_scored[hi]["target_earliest_reveal_et"])[:10] < earliest_tau
+            if is_training_row_revealed_by_quarter_freeze(
+                actual_scored[hi], cal_q, freeze_cutoff_et, earliest_tau_et
+            )
         ]
         cur_eval = [ci for ci in cur_idxs if in_eval_flags[ci]]
         if (not is_warmup) and len(elig_tr) >= min_train_rows and cur_eval:
@@ -1214,20 +1219,47 @@ def run_v2_challenge1_source_explanation_shuffle(
             stds = _np.where(stds < 1e-8, 1.0, stds)
             xs = (x_tr_m - means) / stds
             design = _np.column_stack([_np.ones(n_tr), xs])
+            pen_vec = _np.diag(pen_m)
             beta = _np.zeros(p_dim + 1, dtype=_np.float64)
             beta[0] = float(_np.median(y_tr_v))
-            for _ in range(15):
+
+            def _obj_v(b_v: Any) -> float:
+                ar = _np.abs(y_tr_v - design @ b_v)
+                el = _np.where(ar <= huber_delta_pp, 0.5 * ar * ar, huber_delta_pp * (ar - 0.5 * huber_delta_pp))
+                return float(el.mean() + 0.5 * float(_np.dot(pen_vec * b_v, b_v)))
+
+            cur_l = _obj_v(beta)
+            for it in range(1, 50):
                 resid = y_tr_v - design @ beta
-                abs_r = _np.abs(resid)
-                w = _np.where(abs_r <= huber_delta_pp, 1.0, huber_delta_pp / _np.maximum(abs_r, 1e-9))
-                xtw = design.T * w
-                lhs = (xtw @ design) / n_tr + pen_m + eye_m
-                rhs = (xtw @ y_tr_v) / n_tr
-                beta_new = _np.linalg.solve(lhs, rhs)
-                if float(_np.max(_np.abs(beta_new - beta))) < 1e-4:
-                    beta = beta_new
+                psi = _np.clip(resid, -huber_delta_pp, huber_delta_pp)
+                grad = -(design.T @ psi) / n_tr + pen_vec * beta
+                if float(_np.max(_np.abs(grad))) < 1e-6:
                     break
-                beta = beta_new
+                in_q = (resid >= -huber_delta_pp) & (resid <= huber_delta_pp)
+                acc_ssn = False
+                if it >= 2 and int(in_q.sum()) >= 2:
+                    hess = ((design.T * in_q.astype(_np.float64)) @ design) / n_tr + pen_m + eye_m
+                    step = _np.linalg.solve(hess, -grad)
+                    for alpha in (1.0, 0.5, 0.25):
+                        cand = beta + alpha * step
+                        cl = _obj_v(cand)
+                        if cl < cur_l - 1e-12:
+                            beta = cand
+                            cur_l = cl
+                            acc_ssn = True
+                            break
+                if not acc_ssn:
+                    abs_r = _np.abs(resid)
+                    w = _np.where(abs_r <= huber_delta_pp, 1.0, huber_delta_pp / _np.maximum(abs_r, 1e-9))
+                    xtw = design.T * w
+                    lhs = (xtw @ design) / n_tr + pen_m + eye_m
+                    rhs = (xtw @ y_tr_v) / n_tr
+                    beta_new = _np.linalg.solve(lhs, rhs)
+                    if float(_np.max(_np.abs(beta_new - beta))) < 1e-6:
+                        beta = beta_new
+                        break
+                    beta = beta_new
+                    cur_l = _obj_v(beta)
             x_cur_s = (x_cur_m - means) / stds
             return beta[0] + x_cur_s @ beta[1:]
 
@@ -1312,13 +1344,15 @@ def run_v2_challenge1_source_explanation_shuffle(
                 mdl_a = RegularizedHuberModel(
                     l2_penalty=common_l2_penalty,
                     huber_delta=huber_delta_pp,
-                    max_iter=15,
+                    max_iter=80,
+                    tol=1e-6,
                     use_mean_loss_and_fixed_delta=True,
                 ).fit(xa_tr_p, fd["r_tr"], A_FEATURE_NAMES)
                 mdl_g = RegularizedHuberModel(
                     l2_penalty=common_l2_penalty,
                     huber_delta=huber_delta_pp,
-                    max_iter=15,
+                    max_iter=80,
+                    tol=1e-6,
                     use_mean_loss_and_fixed_delta=True,
                 ).fit(xg_tr_p, fd["r_tr"], g_feature_names)
 
@@ -1475,16 +1509,21 @@ def run_v2_challenge3_episode_and_dominance_sensitivities(
         other_hist: list[dict[str, Any]] = []
         loso_scored_s2: list[dict[str, Any]] = []
 
-        from earnings_readthrough.models.revision_ladder import A_FEATURE_NAMES, TrainingFoldPreprocessor
+        from earnings_readthrough.models.revision_ladder import (
+            A_FEATURE_NAMES,
+            TrainingFoldPreprocessor,
+            compute_quarter_end_training_cutoff_et,
+            is_training_row_revealed_by_quarter_freeze,
+        )
 
         g_fnames = A_FEATURE_NAMES + tuple(f"source_s_x_{lbl}" for lbl in active_interactions)
         for cq in o_qs:
             c_rows = by_q_all[cq]
-            e_tau = min(str(x["forecast_tau_et"])[:10] for x in c_rows)
+            freeze_cutoff_et, earliest_tau_et = compute_quarter_end_training_cutoff_et(cq, c_rows)
             tr_other = [
                 hr
                 for hr in other_hist
-                if str(hr["target_earliest_reveal_et"])[:10] < e_tau
+                if is_training_row_revealed_by_quarter_freeze(hr, cq, freeze_cutoff_et, earliest_tau_et)
             ]
             c_target_s2 = [
                 cr

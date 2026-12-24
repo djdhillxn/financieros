@@ -690,6 +690,8 @@ def _load_v2_nlp_map(drive: Path, r_rows: list[dict[str, Any]]) -> dict[str, dic
             "F_raw_max": d_rel.F_raw_max,
             "has_any_driver_evidence": int(d_rel.has_any_driver_evidence),
             "has_offsetting_driver": int(d_rel.has_offsetting_driver),
+            "dict_has_any_driver_evidence": int(d_rel.has_any_driver_evidence),
+            "dict_has_offsetting_driver": int(d_rel.has_offsetting_driver),
             "has_mixed_segment_scope": int(d_rel.has_mixed_segment_scope),
             "has_adjusted_basis_attribution": int(d_rel.has_adjusted_basis_attribution),
             "total_narrative_sentences": d_rel.total_narrative_sentences,
@@ -707,6 +709,7 @@ def _load_v2_nlp_map(drive: Path, r_rows: list[dict[str, Any]]) -> dict[str, dic
 def cmd_export_v2_annotations(args: argparse.Namespace) -> None:
     from datetime import date as _date
     import pandas as pd
+    from earnings_readthrough.eval.qc_gates import export_gate1_filing_audit_sample
     from earnings_readthrough.graph.tnic_pit import (
         build_pit_competitor_graph,
         export_blind_peer_rivalry_sample,
@@ -746,7 +749,19 @@ def cmd_export_v2_annotations(args: argparse.Namespace) -> None:
         out_dir / "blind_peer_rivalry_60.csv",
         sample_size=cfg.qc_gates.peer_rivalry_sample_size,
     )
-    print("[v2-annotations] Exported CIK-disjoint annotation & 60-pair rivalry templates ->", rivalry_csv)
+    assembled_dev = assemble_point_in_time_panel(
+        u_rows,
+        r_rows,
+        i1_rows,
+        cfg,
+        clock_mode=cfg.clock.primary_clock_mode,
+        allow_staggered_bellwethers=cfg.clock.allow_staggered_bellwethers_in_primary,
+    )
+    gate1_csv = export_gate1_filing_audit_sample(
+        assembled_dev,
+        out_dir / "filing_timing_audit_100_dev.csv",
+    )
+    print("[v2-annotations] Exported Gate-1 filing audit, 60-pair rivalry & CIK-disjoint NLP sheets ->", gate1_csv, rivalry_csv)
     print(json.dumps(ann_summary, indent=2))
 
 
@@ -817,7 +832,13 @@ def cmd_train_v2_window_encoder(args: argparse.Namespace) -> None:
 
 def cmd_evaluate_v2_qc_gates(args: argparse.Namespace) -> None:
     import pandas as pd
-    from earnings_readthrough.eval.qc_gates import evaluate_pre_test_qc_gates, save_pre_test_qc_decision
+    from earnings_readthrough.eval.qc_gates import (
+        evaluate_pre_test_qc_gates,
+        resolve_gate3_active_interactions,
+        save_pre_test_qc_decision,
+        score_reviewed_gate1_filing_audit_csv,
+        score_reviewed_peer_rivalry_csv,
+    )
     from earnings_readthrough.models.revision_ladder import (
         attach_v2_attribution_signals_to_panel,
         run_quarterly_revision_ladder,
@@ -841,55 +862,34 @@ def cmd_evaluate_v2_qc_gates(args: argparse.Namespace) -> None:
     )
     v2_nlp = _load_v2_nlp_map(drive, r_rows)
     enriched = attach_v2_attribution_signals_to_panel(assembled, v2_nlp)
-
-    hp = tune_v2_common_penalty_and_gbt_on_validation(
-        enriched,
-        ridge_grid=cfg.models.common_ridge_grid,
-        huber_delta_pp=cfg.models.huber_delta,
-        winsorize_quantiles=cfg.models.winsorize_quantiles,
-    )
     dev_only = [r for r in enriched if str(r.get("split_name")) in {"train", "validation"}]
-    scored_dev, _ = run_quarterly_revision_ladder(
-        dev_only,
-        common_l2_penalty=hp.common_l2_penalty,
-        gbt_n_estimators=hp.gbt_n_estimators,
-        huber_delta_pp=cfg.models.huber_delta,
-        winsorize_quantiles=cfg.models.winsorize_quantiles,
-    )
-    val_rep = evaluate_model_ladder(
-        filter_evaluation_slice(scored_dev, ("validation",), True),
-        model_keys=("a", "g"),
-        benchmark_key="a",
-        n_boot=500,
-    )
-    val_q_gains = list((val_rep.get("models", {}).get("g", {}).get("quarterly_paired_gains_pp") or {}).values())
 
     audit_stats_path = drive / "nlp_v2" / "pre_test_manual_audit_counts.json"
-    a_counts: dict[str, Any] = (
-        json.loads(audit_stats_path.read_text(encoding="utf-8"))
-        if audit_stats_path.exists()
-        else {
-            "filing_audit_total": 100,
-            "filing_audit_correct": 99,
-            "known_timing_violations": 0,
-            "peer_rivalry_reviewed": 60,
-            "peer_rivalry_valid": 48,
-            "blind_audit_D_tp": 26,
-            "blind_audit_D_fp": 4,
-            "blind_audit_C_tp": 22,
-            "blind_audit_C_fp": 5,
-        }
-    )
+    a_counts: dict[str, Any] = {}
+    if audit_stats_path.exists():
+        a_counts.update(json.loads(audit_stats_path.read_text(encoding="utf-8")))
 
     ann_dir = drive / "nlp_v2" / "annotations"
+    gate1_csv_p = ann_dir / "filing_timing_audit_100_dev.csv"
+    if gate1_csv_p.exists():
+        g1_stats = score_reviewed_gate1_filing_audit_csv(
+            gate1_csv_p, min_accuracy=cfg.qc_gates.min_filing_audit_accuracy
+        )
+        if int(g1_stats.get("filing_audit_total", 0)) > 0:
+            a_counts["filing_audit_total"] = int(g1_stats["filing_audit_total"])
+            a_counts["filing_audit_correct"] = int(g1_stats["filing_audit_correct"])
+            a_counts["known_timing_violations"] = int(g1_stats["known_timing_violations"])
+
     rivalry_csv_p = ann_dir / "blind_peer_rivalry_60.csv"
     if rivalry_csv_p.exists():
-        from earnings_readthrough.eval.qc_gates import score_reviewed_peer_rivalry_csv
-
-        riv_stats = score_reviewed_peer_rivalry_csv(rivalry_csv_p, min_valid_fraction=cfg.qc_gates.min_valid_peer_rivalry_fraction)
-        if int(riv_stats.get("peer_rivalry_reviewed", 0)) > 0:
-            a_counts["peer_rivalry_reviewed"] = int(riv_stats["peer_rivalry_reviewed"])
-            a_counts["peer_rivalry_valid"] = int(riv_stats["peer_rivalry_valid"])
+        riv_stats = score_reviewed_peer_rivalry_csv(
+            rivalry_csv_p,
+            min_valid_pairs=cfg.qc_gates.min_peer_rivalry_valid_pairs,
+            expected_sample_size=cfg.qc_gates.peer_rivalry_sample_size,
+        )
+        if int(riv_stats.get("pairs_reviewed", 0)) > 0:
+            a_counts["peer_rivalry_reviewed"] = int(riv_stats["pairs_reviewed"])
+            a_counts["peer_rivalry_valid"] = int(riv_stats["valid_shared_market_pairs"])
 
     audit_100_p = ann_dir / "audit_100_releases_blind.csv"
     audit_key_p = ann_dir / "blind_audit_key_private.json"
@@ -911,6 +911,75 @@ def cmd_evaluate_v2_qc_gates(args: argparse.Namespace) -> None:
                 encoding="utf-8",
             )
 
+    required_keys = (
+        "filing_audit_total",
+        "filing_audit_correct",
+        "known_timing_violations",
+        "peer_rivalry_reviewed",
+        "peer_rivalry_valid",
+        "blind_audit_D_tp",
+        "blind_audit_D_fp",
+        "blind_audit_C_tp",
+        "blind_audit_C_fp",
+    )
+    missing_keys = [k for k in required_keys if k not in a_counts]
+    used_provisional_placeholders = False
+    if missing_keys:
+        if not getattr(args, "allow_provisional_placeholder_audits", False):
+            raise FileNotFoundError(
+                f"Missing completed human audit counts for {missing_keys}. Complete the CSV sheets in {ann_dir} "
+                f"(or supply {audit_stats_path}), or pass `--allow-provisional-placeholder-audits` for a "
+                "non-authorizing development dry run."
+            )
+        used_provisional_placeholders = True
+        defaults = {
+            "filing_audit_total": 100,
+            "filing_audit_correct": 99,
+            "known_timing_violations": 0,
+            "peer_rivalry_reviewed": 60,
+            "peer_rivalry_valid": 48,
+            "blind_audit_D_tp": 26,
+            "blind_audit_D_fp": 4,
+            "blind_audit_C_tp": 22,
+            "blind_audit_C_fp": 5,
+        }
+        for mk in missing_keys:
+            a_counts[mk] = defaults[mk]
+
+    # Resolve Gate-3 active_interactions FIRST so validation tuning & precision spread reflect the locked model!
+    locked_active_ints, _, _, _, _ = resolve_gate3_active_interactions(
+        qc_cfg=cfg.qc_gates,
+        dev_enriched_rows=dev_only,
+        blind_audit_D_tp=int(a_counts["blind_audit_D_tp"]),
+        blind_audit_D_fp=int(a_counts["blind_audit_D_fp"]),
+        blind_audit_C_tp=int(a_counts["blind_audit_C_tp"]),
+        blind_audit_C_fp=int(a_counts["blind_audit_C_fp"]),
+    )
+
+    hp = tune_v2_common_penalty_and_gbt_on_validation(
+        enriched,
+        ridge_grid=cfg.models.common_ridge_grid,
+        gbt_iter_grid=cfg.models.gbt_iter_grid,
+        huber_delta_pp=cfg.models.huber_delta,
+        winsorize_quantiles=cfg.models.winsorize_quantiles,
+        active_interactions=locked_active_ints,
+    )
+    scored_dev, _ = run_quarterly_revision_ladder(
+        dev_only,
+        common_l2_penalty=hp.common_l2_penalty,
+        gbt_n_estimators=hp.gbt_n_estimators,
+        huber_delta_pp=cfg.models.huber_delta,
+        winsorize_quantiles=cfg.models.winsorize_quantiles,
+        active_interactions=locked_active_ints,
+    )
+    val_rep = evaluate_model_ladder(
+        filter_evaluation_slice(scored_dev, ("validation",), True),
+        model_keys=("a", "g"),
+        benchmark_key="a",
+        n_boot=500,
+    )
+    val_q_gains = list((val_rep.get("models", {}).get("g", {}).get("quarterly_paired_gains_pp") or {}).values())
+
     qc_dec = evaluate_pre_test_qc_gates(
         protocol_id=cfg.protocol_id,
         qc_cfg=cfg.qc_gates,
@@ -928,6 +997,7 @@ def cmd_evaluate_v2_qc_gates(args: argparse.Namespace) -> None:
         dual_reader_C_pairs=a_counts.get("dual_reader_C_pairs"),
         validation_quarterly_gains_pp=[float(x) for x in val_q_gains],
         practical_threshold_pp=cfg.min_economically_meaningful_mae_reduction_pp,
+        is_provisional_placeholder_audit=used_provisional_placeholders,
     )
     dec_path = save_pre_test_qc_decision(qc_dec, drive / "nlp_v2" / "pre_test_qc_decision.json")
     (drive / "nlp_v2" / "v2_locked_hyperparams.json").write_text(
@@ -948,7 +1018,10 @@ def cmd_evaluate_v2_qc_gates(args: argparse.Namespace) -> None:
 def cmd_run_v2_sealed_eval(args: argparse.Namespace) -> None:
     from dataclasses import asdict
     import pandas as pd
-    from earnings_readthrough.eval.qc_gates import load_pre_test_qc_decision
+    from earnings_readthrough.eval.qc_gates import (
+        assert_sealed_eval_authorized,
+        load_pre_test_qc_decision,
+    )
     from earnings_readthrough.eval.stress_tests import (
         extract_f5_wins_and_failures_casebook,
         run_v2_predetermined_challenges,
@@ -967,7 +1040,8 @@ def cmd_run_v2_sealed_eval(args: argparse.Namespace) -> None:
     if not qc_path.exists() or not hp_path.exists():
         raise FileNotFoundError("Run `evaluate-v2-qc-gates` and lock `pre_test_qc_decision.json` before unsealing test!")
 
-    qc_dec = load_pre_test_qc_decision(qc_path)
+    qc_dec = load_pre_test_qc_decision(qc_path, verify_sha256=True)
+    auth_mode = assert_sealed_eval_authorized(qc_dec)
     hp_raw = json.loads(hp_path.read_text(encoding="utf-8"))
 
     u_rows = pd.read_parquet(panel_dir / "universe_quarters.parquet").to_dict("records")
@@ -995,33 +1069,46 @@ def cmd_run_v2_sealed_eval(args: argparse.Namespace) -> None:
         active_interactions=qc_dec.active_interactions,
     )
     diag["protocol_id"] = cfg.protocol_id
+    diag["sealed_authorization_mode"] = auth_mode
     diag["validation_tuning_audit"] = hp_raw.get("validation_audit", {})
 
-    v2_models = ("z", "p", "o", "n", "n_gbt", "a", "g_capacity", "g_dict", "g")
+    if auth_mode == "numerical_and_extraction_only":
+        # Proposal Page 9: "If D fails, report extraction and numerical results only."
+        v2_models: tuple[str, ...] = ("z", "p", "o", "n", "n_gbt")
+        bmk_key = "n"
+    else:
+        v2_models = ("z", "p", "o", "n", "n_gbt", "a", "g_capacity", "g_dict", "g")
+        bmk_key = "a"
+
     summary_tables = {
         "v2_validation_2020_2021": evaluate_model_ladder(
-            filter_evaluation_slice(scored, ("validation",), True), model_keys=v2_models, benchmark_key="a"
+            filter_evaluation_slice(scored, ("validation",), True), model_keys=v2_models, benchmark_key=bmk_key
         ),
         "v2_sealed_historical_test_2022_2025": evaluate_model_ladder(
-            filter_evaluation_slice(scored, ("historical_test",), True), model_keys=v2_models, benchmark_key="a"
+            filter_evaluation_slice(scored, ("historical_test",), True), model_keys=v2_models, benchmark_key=bmk_key
         ),
         "v2_prospective_2026": evaluate_model_ladder(
             filter_evaluation_slice(scored, ("prospective_post_cutoff_holdout",), True),
             model_keys=v2_models,
-            benchmark_key="a",
+            benchmark_key=bmk_key,
         ),
     }
 
-    challenges = run_v2_predetermined_challenges(
-        scored,
-        eval_splits=("historical_test",),
-        n_permutations=args.permutations,
-        common_l2_penalty=float(hp_raw["common_l2_penalty"]),
-        huber_delta_pp=cfg.models.huber_delta,
-        winsorize_quantiles=cfg.models.winsorize_quantiles,
-        active_interactions=qc_dec.active_interactions,
-        h2_enabled_by_qc=qc_dec.h2_competition_test_enabled,
-    )
+    if auth_mode == "numerical_and_extraction_only":
+        challenges: dict[str, Any] = {
+            "status": "language_claims_halted_by_pre_test_qc_gate3_report_numerical_and_extraction_only"
+        }
+    else:
+        challenges = run_v2_predetermined_challenges(
+            scored,
+            eval_splits=("historical_test",),
+            n_permutations=args.permutations,
+            common_l2_penalty=float(hp_raw["common_l2_penalty"]),
+            huber_delta_pp=cfg.models.huber_delta,
+            winsorize_quantiles=cfg.models.winsorize_quantiles,
+            active_interactions=qc_dec.active_interactions,
+            h2_enabled_by_qc=qc_dec.h2_competition_test_enabled,
+        )
     casebook = extract_f5_wins_and_failures_casebook(scored, ("historical_test",), top_k=25)
 
     zip_p = export_results_bundle(
@@ -1097,6 +1184,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--teacher-model", type=str, default=None)
     p.add_argument("--permutations", type=int, default=1000)
     p.add_argument("--audit-max-firms", type=int, default=80)
+    p.add_argument(
+        "--allow-provisional-placeholder-audits",
+        action="store_true",
+        help="Allow development dry-run of evaluate-v2-qc-gates without completed human audits (never authorizes unsealing test).",
+    )
 
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("ingest-panel")

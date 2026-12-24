@@ -21,7 +21,12 @@ from typing import Any
 
 from earnings_readthrough.eval.metrics import circular_block_bootstrap_ci, newey_west_mean_se
 from earnings_readthrough.models.linear_huber import RegularizedHuberModel
-from earnings_readthrough.models.revision_ladder import A_FEATURE_NAMES, TrainingFoldPreprocessor
+from earnings_readthrough.models.revision_ladder import (
+    A_FEATURE_NAMES,
+    TrainingFoldPreprocessor,
+    compute_quarter_end_training_cutoff_et,
+    is_training_row_revealed_by_quarter_freeze,
+)
 
 
 def evaluate_h2_directional_transfer_slopes(
@@ -68,13 +73,13 @@ def evaluate_h2_directional_transfer_slopes(
 
     for cal_q in ordered_qs:
         cur_rows = by_q[cal_q]
-        earliest_tau = min(str(r["forecast_tau_et"])[:10] for r in cur_rows)
+        freeze_cutoff_et, earliest_tau_et = compute_quarter_end_training_cutoff_et(cal_q, cur_rows)
         is_warmup = cal_q in warmup_qs
 
         elig_tr = [
             hr
             for hr in history_pool
-            if str(hr["target_earliest_reveal_et"])[:10] < earliest_tau
+            if is_training_row_revealed_by_quarter_freeze(hr, cal_q, freeze_cutoff_et, earliest_tau_et)
         ]
 
         cur_eval = [
