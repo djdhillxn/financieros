@@ -98,6 +98,7 @@ def prepare_teacher_input_text(
     neuter_entities: bool = True,
     max_chars: int = 14000,
     peer_gazetteer: UniverseEntityGazetteer | None = None,
+    historical_names: tuple[str, ...] = (),
 ) -> str:
     """Prepare narrative excerpt for the Teacher (de-identifying company/peers/execs/cities/dates while preserving directional prose)."""
     clipped = (clean_narrative or "")[:max_chars]
@@ -118,6 +119,8 @@ def prepare_teacher_input_text(
         clipped,
         entity_name=entity_name,
         ticker=ticker,
+        entity_aliases=historical_names,
+        header_sample=clipped[:2000],
         peer_gazetteer=peer_gazetteer,
         mask_numbers=False,
     )
@@ -215,12 +218,20 @@ def export_blind_human_audit_csv(
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for idx, r in enumerate(picked, start=1):
+            hist_names: tuple[str, ...] = ()
+            raw_hist = r.get("all_historical_names_json")
+            if raw_hist and isinstance(raw_hist, str):
+                try:
+                    hist_names = tuple(str(x) for x in json.loads(raw_hist) if x)
+                except json.JSONDecodeError:
+                    hist_names = ()
             txt = prepare_teacher_input_text(
                 str(r["clean_narrative"]),
                 entity_name=str(r.get("entity_name") or ""),
                 ticker=str(r.get("ticker") or ""),
                 neuter_entities=True,
                 max_chars=4500,
+                historical_names=hist_names,
             )
             writer.writerow(
                 {
@@ -320,12 +331,20 @@ def run_teacher_annotation_colab(
             prompts: list[str] = []
 
             for r in chunk:
+                hist_names: tuple[str, ...] = ()
+                raw_hist = r.get("all_historical_names_json")
+                if raw_hist and isinstance(raw_hist, str):
+                    try:
+                        hist_names = tuple(str(x) for x in json.loads(raw_hist) if x)
+                    except json.JSONDecodeError:
+                        hist_names = ()
                 src_txt = prepare_teacher_input_text(
                     str(r["clean_narrative"]),
                     entity_name=str(r.get("entity_name") or ""),
                     ticker=str(r.get("ticker") or ""),
                     neuter_entities=neuter_entities,
                     peer_gazetteer=peer_gazetteer,
+                    historical_names=hist_names,
                 )
                 prep_texts.append(src_txt)
                 msgs = [

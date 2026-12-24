@@ -502,26 +502,40 @@ WIRE_DATELINE_ALLCAPS_CITY_RE = re.compile(
 
 # C-suite executive quote attribution patterns
 EXEC_TITLE_CORE = (
-    r"(?:Chief\s+(?:Executive|Financial|Operating|Technology|Commercial|Revenue|Medical|Legal)\s+Officer|"
+    r"(?i:Chief\s+(?:Executive|Financial|Operating|Technology|Commercial|Revenue|Medical|Legal)\s+Officer|"
     r"CEO|CFO|COO|CTO|Chair(?:man|woman|person)?(?:\s+and\s+CEO)?|President(?:\s+and\s+CEO)?|"
     r"Executive\s+Vice\s+President|EVP|Senior\s+Vice\s+President|SVP)"
 )
-PERSON_NAME_PAT = r"([A-Z][a-z]{1,15}(?:\s+[A-Z]\.)?(?:\s+[A-Z][a-zA-Z\-']{1,18}){1,2})"
+EXEC_SPEECH_VERBS = (
+    r"(?i:said|commented|stated|added|noted|remarked|concluded|continued|shared|"
+    r"made\s+the\s+following\s+comments)"
+)
+PERSON_NAME_PAT = (
+    r"((?:(?:Dr|Mr|Ms|Mrs)\.?\s+)?[A-Z][a-z]{1,15}(?:\s+[A-Z]\.)?(?:\s+[A-Z][a-zA-Z\-']{1,18}){1,2})"
+)
+
+PRODUCT_TRADEMARK_TOKEN_RE = re.compile(
+    r"\b[A-Z0-9][A-Za-z0-9\-']*(?:\s+[A-Z0-9][A-Za-z0-9\-']*){0,2}\s*(?:[™®℠]|\((?:TM|R|SM)\))"
+)
+SIGNATURE_FLAGSHIP_PRODUCTS_RE = re.compile(
+    r"\b(?:da\s+Vinci(?:\s+(?:5|Xi|Si|SP|X|S))?|FreeStyle\s+Libre(?:\s+[23])?)\b",
+    re.IGNORECASE,
+)
 
 EXEC_PATTERNS: tuple[re.Pattern[str], ...] = (
     # "said Kevin A. Lobo, Chair and CEO"
     re.compile(
-        rf"\b(said|commented|stated|added|noted)\s+{PERSON_NAME_PAT}"
-        rf"(\s*,\s*[^\.!\?\n]{{0,55}}?\b{EXEC_TITLE_CORE}\b)"
+        rf"\b({EXEC_SPEECH_VERBS})\s+{PERSON_NAME_PAT}"
+        rf"(\s*,\s*[^\.!\?\n]{{0,65}}?\b{EXEC_TITLE_CORE}\b)"
     ),
-    # "said ServiceNow CFO Gina Mastantuono" / "said AMD EVP, CFO and Treasurer Jean Hu"
+    # "said ServiceNow CFO Gina Mastantuono" / "said AMD Chair and CEO Dr. Lisa Su"
     re.compile(
-        rf"\b(said|commented|stated|added|noted)\s+([^\.!\?\n]{{0,55}}?\b{EXEC_TITLE_CORE}(?:\s+and\s+[A-Z][a-z]+)?)\s+"
+        rf"\b({EXEC_SPEECH_VERBS})\s+([^\.!\?\n]{{0,65}}?\b{EXEC_TITLE_CORE}(?:\s+(?i:and\s+[A-Za-z]+))?)\s+"
         rf"{PERSON_NAME_PAT}"
     ),
-    # "David Gibbs, CEO, said"
+    # "David Gibbs, CEO, said" / "Haviv Ilan, [FIRM]'s president and CEO, made the following comments"
     re.compile(
-        rf"{PERSON_NAME_PAT}(\s*,\s*[^\.!\?\n]{{0,55}}?\b{EXEC_TITLE_CORE}\b[^\.!\?\n]{{0,25}}?\b(?:said|commented|stated))"
+        rf"{PERSON_NAME_PAT}(\s*,\s*[^\.!\?\n]{{0,65}}?\b{EXEC_TITLE_CORE}\b[^\.!\?\n]{{0,45}}?\b{EXEC_SPEECH_VERBS})"
     ),
 )
 
@@ -822,6 +836,7 @@ def neuter_release_text(
     header_sample: str = "",
     peer_gazetteer: UniverseEntityGazetteer | None = None,
     mask_numbers: bool = True,
+    mask_product_trademarks: bool = True,
 ) -> str:
     """Comprehensive deterministic entity, peer, executive, city, date, and number neutering."""
     if not text:
@@ -877,24 +892,27 @@ def neuter_release_text(
     # 5. Mask quoted C-suite executive names -> [EXEC]
     out = mask_executive_names(out)
 
-    # 6. Mask cross-universe peer/competitor mentions -> [OTHER_FIRM]
+    # 6. Mask cross-universe peer/competitor mentions -> [OTHER_FIRM] and explicit [™®℠] product trademarks -> [PRODUCT]
     if peer_gazetteer is not None and peer_gazetteer.pattern is not None:
         out = peer_gazetteer.pattern.sub("[OTHER_FIRM]", out)
+    if mask_product_trademarks:
+        out = PRODUCT_TRADEMARK_TOKEN_RE.sub("[PRODUCT]", out)
+        out = SIGNATURE_FLAGSHIP_PRODUCTS_RE.sub("[PRODUCT]", out)
 
     # Restore protected geographic phrases
     for ph, phrase in placeholders:
         out = out.replace(ph, phrase)
 
-    # 7. Mask explicit dates and 4-digit calendar/fiscal years
+    # 7. Mask explicit dates and 4-digit calendar/fiscal years (preserving surrounding spaces for clean WordPiece tokens!)
     out = DATE_MDY_RE.sub("[DATE]", out)
     out = NUMERIC_SLASH_DATE_RE.sub("[DATE]", out)
-    out = re.sub(r"\b(?:FY|CY|[1-4]Q|Q[1-4])?\s*20[12]\d\b", "[YEAR]", out)
+    out = re.sub(r"\b(?:(?:FY|CY|[1-4]Q|Q[1-4])\s*)?20[12]\d\b", "[YEAR]", out)
     out = re.sub(r"\b(?:[1-4]Q|Q[1-4])['’]?[12]\d\b", "[QUARTER]", out, flags=re.IGNORECASE)
 
-    # 8. Optional numeric masking for ChronoBERT student (kept False for Teacher verbatim quote check)
+    # 8. Optional numeric masking for ChronoBERT/FinBERT (kept False for Teacher verbatim quote check)
     if mask_numbers:
         out = re.sub(
-            r"\$\s*\d[\d,]*(?:\.\d+)?\s*(?:billion|million|thousand|[BMK]\b)?",
+            r"\$\s*\d[\d,]*(?:\.\d+)?(?:\s*(?:billion|million|thousand|[BMK]\b))?",
             "[AMT]",
             out,
             flags=re.IGNORECASE,

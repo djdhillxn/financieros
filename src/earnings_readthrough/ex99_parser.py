@@ -117,10 +117,11 @@ def _trim_safe_harbor_boilerplate(text: str, min_offset: int = 800) -> str:
     'Notice regarding forward-looking statements' and 'Information regarding forward-looking statements'.
     """
     pattern = re.compile(
-        r"(?:^|\n)\s*(?:(?:NOTICE|INFORMATION|SPECIAL\s+NOTE|NOTE|STATEMENT|ADVISORY)\s+REGARDING\s+)?"
-        r"(?:FORWARD[- ]LOOKING\s+(?:STATEMENTS|INFORMATION)|"
+        r"(?:^|\n)\s*(?:(?:(?:CAUTION(?:ARY)?|NOTICE|INFORMATION|SPECIAL\s+NOTE|NOTE|STATEMENT|ADVISORY)"
+        r"(?:\s+(?:NOTE|STATEMENT|INFORMATION|LANGUAGE))?\s+(?:REGARDING|CONCERNING|ON)\s+)?"
+        r"FORWARD[- ]LOOKING\s+(?:STATEMENTS|INFORMATION)|"
         r"SAFE\s+HARBOR(?:\s+STATEMENT|\s+PROVISION|\s+FOR\s+FORWARD[- ]LOOKING)?|"
-        r"CAUTIONARY\s+(?:NOTE|STATEMENT|INFORMATION|LANGUAGE)\s*(?:REGARDING\s+FORWARD[- ]LOOKING)?)\b",
+        r"CAUTIONARY\s+(?:NOTE|STATEMENT|INFORMATION|LANGUAGE)\s*(?:(?:REGARDING|CONCERNING)\s+FORWARD[- ]LOOKING)?)\b",
         re.IGNORECASE,
     )
     for m in pattern.finditer(text):
@@ -163,11 +164,15 @@ class _StructuredHTMLParser(HTMLParser):
     """Extracts full text, table-stripped prose narrative, and 2D tables while skipping iXBRL hidden blocks."""
 
     SKIP_TAGS = frozenset({"style", "script", "head", "title", "ix:header", "ix:hidden"})
-    BLOCK_TAGS = frozenset({"p", "div", "li", "tr", "h1", "h2", "h3", "h4", "br", "hr"})
+    BLOCK_TAGS = frozenset(
+        {"p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "br", "hr", "ul", "ol", "blockquote", "section", "article"}
+    )
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._skip_depth = 0
+        self._pre_depth = 0
+        self._saw_block_tag = False
         self._in_table = 0
         self._in_cell = False
         self._current_cell: list[str] = []
@@ -195,7 +200,12 @@ class _StructuredHTMLParser(HTMLParser):
             return
         if self._skip_depth > 0:
             return
+        if t == "pre":
+            self._pre_depth += 1
+            self._append_chunk("\n")
+            return
         if t == "table":
+            self._saw_block_tag = True
             if self._in_table == 0:
                 recent_tail = "".join(self._text_chunks[-60:])
                 self._current_table_caption = " ".join(recent_tail.split())[-450:]
@@ -205,6 +215,7 @@ class _StructuredHTMLParser(HTMLParser):
             self._text_chunks.append("\n")
             return
         if t in self.BLOCK_TAGS:
+            self._saw_block_tag = True
             self._append_chunk("\n")
         if t == "tr" and self._in_table == 1:
             self._current_row = []
@@ -224,6 +235,11 @@ class _StructuredHTMLParser(HTMLParser):
                 self._skip_depth -= 1
             return
         if self._skip_depth > 0:
+            return
+        if t == "pre":
+            if self._pre_depth > 0:
+                self._pre_depth -= 1
+            self._append_chunk("\n")
             return
         if t in {"td", "th"} and self._in_table == 1 and self._in_cell:
             cell_txt = " ".join("".join(self._current_cell).split())
@@ -255,7 +271,10 @@ class _StructuredHTMLParser(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._skip_depth > 0:
             return
-        cleaned = data.replace("\xa0", " ")
+        if self._saw_block_tag and self._pre_depth == 0:
+            cleaned = re.sub(r"[\r\n\t\xa0]+", " ", data)
+        else:
+            cleaned = data.replace("\xa0", " ")
         self._append_chunk(cleaned)
         if self._in_cell:
             self._current_cell.append(cleaned)
@@ -1567,9 +1586,13 @@ _PRELIMINARY_RESULTS_RE = re.compile(
 
 _ADJUSTED_REVENUE_COMMENTARY_RE = re.compile(
     r"\b(?:adjusted\s+(?:operating\s+)?(?:revenue[s]?|net\s+sales)|"
+    r"adjusted\s+financial\s+results|"
+    r"adjusted\s+primarily\s+for\s+(?:the\s+)?(?:third[- ]party\s+)?refinery\s+sales|"
     r"excluding\s+(?:third[- ]party\s+)?refinery\s+sales|"
-    r"organic\s+(?:constant[- ]currency\s+)?(?:revenue[s]?|net\s+sales|sales)|"
-    r"in\s+constant\s+currenc(?:y|ies))\b",
+    r"organic\s+(?:constant[- ]currency\s+)?(?:revenue[s]?|net\s+sales|sales)(?:\s+growth)?|"
+    r"operational\s+(?:\d+\s+)?basis|"
+    r"in\s+constant\s+currenc(?:y|ies)|"
+    r"on\s+a\s+constant[- ]currency\s+basis)\b",
     re.IGNORECASE,
 )
 
@@ -1663,7 +1686,7 @@ def parse_complete_8k_release(
     )
     reported_pe_hint = extract_reported_period_end_hint(doc.full_text, doc.tables)
     rel_kind = classify_release_document_kind(doc, trev)
-    basis_diff = bool(_ADJUSTED_REVENUE_COMMENTARY_RE.search(doc.prose_narrative[:8000]))
+    basis_diff = bool(_ADJUSTED_REVENUE_COMMENTARY_RE.search(doc.prose_narrative))
 
     ref_rev = reference_quarterly_revenue_usd
     if ref_rev is None and trev is not None and trev.current_3m_revenue_usd > 0:

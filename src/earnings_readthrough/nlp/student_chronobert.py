@@ -23,6 +23,7 @@ Phase C GPU & Statistical Hardening:
 from __future__ import annotations
 
 from contextlib import nullcontext
+from datetime import date
 import json
 import math
 from pathlib import Path
@@ -30,6 +31,7 @@ import random
 from typing import Any
 
 from earnings_readthrough.deacs_schema import DEACS_CHANNELS
+from earnings_readthrough.entity_neuterer import build_universe_gazetteer
 from earnings_readthrough.nlp.window_segmenter import build_release_evidence_windows
 
 
@@ -245,6 +247,14 @@ def train_and_infer_rolling_chronobert_colab(
     text_col = "neutered_narrative" if use_neutered_input else "clean_narrative"
     df = df[df[text_col].notna()].copy()
     df["filing_year"] = df["filing_date"].str.slice(0, 4).astype(int)
+    peer_gazetteer = (
+        build_universe_gazetteer(
+            (str(r.get("entity_name") or ""), str(r.get("ticker") or ""))
+            for r in df[["entity_name", "ticker"]].drop_duplicates().to_dict("records")
+        )
+        if (use_neutered_input and {"entity_name", "ticker"}.issubset(set(df.columns)))
+        else None
+    )
 
     num_channels = len(DEACS_CHANNELS)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -259,12 +269,32 @@ def train_and_infer_rolling_chronobert_colab(
         items: list[dict[str, Any]] = []
         for r in records:
             txt = str(r[text_col])
+            hist_names: tuple[str, ...] = ()
+            raw_hist = r.get("all_historical_names_json")
+            if raw_hist and isinstance(raw_hist, str):
+                try:
+                    hist_names = tuple(str(x) for x in json.loads(raw_hist) if x)
+                except json.JSONDecodeError:
+                    hist_names = ()
+            pe_raw = str(r.get("matched_period_end") or "")[:10]
+            pe_d: date | None = None
+            if len(pe_raw) == 10:
+                try:
+                    pe_d = date.fromisoformat(pe_raw)
+                except ValueError:
+                    pe_d = None
+
             # Extract self-contained eligible sales windows directly from the document's own prose
             # (ZERO reliance on `verified_quotes_json` from the 32B teacher at inference time!)
             wins = build_release_evidence_windows(
                 str(r.get("clean_narrative") or txt),
                 accession_number=str(r["accession_number"]),
+                entity_name=str(r.get("entity_name") or "") if use_neutered_input else "",
+                ticker=str(r.get("ticker") or "") if use_neutered_input else "",
+                historical_names=hist_names if use_neutered_input else (),
+                peer_gazetteer=peer_gazetteer if use_neutered_input else None,
                 mask_numbers=use_neutered_input,
+                period_end=pe_d,
             )
             elig_spans = [
                 (w.neutered_window_text if use_neutered_input and w.neutered_window_text else w.center_sentence)

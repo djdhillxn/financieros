@@ -616,6 +616,8 @@ def cmd_run_full_eval(args: argparse.Namespace) -> None:
 
 
 def _load_v2_nlp_map(drive: Path, r_rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    from datetime import date as _date
+    from earnings_readthrough.entity_neuterer import build_universe_gazetteer
     from earnings_readthrough.nlp.dictionary_attribution import extract_release_attribution_dictionary_v2
 
     enc_json = drive / "nlp_v2" / "v2_window_encoder_predictions.json"
@@ -624,28 +626,77 @@ def _load_v2_nlp_map(drive: Path, r_rows: list[dict[str, Any]]) -> dict[str, dic
         for item in json.loads(enc_json.read_text(encoding="utf-8")):
             enc_by_acc[str(item["accession_number"])] = item
 
+    gaz_pairs: list[tuple[str, str]] = []
+    for row in r_rows:
+        en = str(row.get("entity_name") or "")
+        tk = str(row.get("ticker") or "")
+        if en or tk:
+            gaz_pairs.append((en, tk))
+    peer_gaz = build_universe_gazetteer(gaz_pairs)
+
     out: dict[str, dict[str, Any]] = {}
     for row in r_rows:
         acc = str(row["accession_number"])
         prose = row.get("clean_narrative") or row.get("prose_narrative") or ""
-        yoy = float(row.get("ex99_table_yoy_pp") or 0.0)
-        d_rel = extract_release_attribution_dictionary_v2(prose, accession_number=acc, headline_yoy_growth_pp=yoy)
+        raw_yoy = row.get("ex99_table_yoy_pp")
+        yoy = (
+            float(raw_yoy)
+            if (raw_yoy is not None and not (isinstance(raw_yoy, float) and math.isnan(raw_yoy)))
+            else 0.0
+        )
+        hist_names: tuple[str, ...] = ()
+        raw_hist = row.get("all_historical_names_json")
+        if raw_hist and isinstance(raw_hist, str):
+            try:
+                hist_names = tuple(str(x) for x in json.loads(raw_hist) if x)
+            except json.JSONDecodeError:
+                hist_names = ()
+        pe_raw = str(row.get("matched_period_end") or "")[:10]
+        pe_d = None
+        if len(pe_raw) == 10:
+            try:
+                pe_d = _date.fromisoformat(pe_raw)
+            except ValueError:
+                pe_d = None
+
+        d_rel = extract_release_attribution_dictionary_v2(
+            prose,
+            cik=str(row.get("cik") or ""),
+            accession_number=acc,
+            headline_yoy_growth_pp=yoy,
+            entity_name=str(row.get("entity_name") or ""),
+            ticker=str(row.get("ticker") or ""),
+            historical_names=hist_names,
+            peer_gazetteer=peer_gaz,
+            period_end=pe_d,
+        )
         sent = score_loughran_mcdonald_sentiment(prose)
         entry: dict[str, Any] = {
             "clean_narrative": prose,
+            "matched_period_end": pe_raw,
+            "commentary_basis_differs_from_gaap": int(bool(row.get("commentary_basis_differs_from_gaap", False))),
             "lm_net_sentiment": sent["lm_net_sentiment"],
             "dict_D_score": d_rel.D_score,
             "dict_C_score": d_rel.C_score,
             "dict_F_score": d_rel.F_score,
+            "dict_D_raw_max": d_rel.D_raw_max,
+            "dict_C_raw_max": d_rel.C_raw_max,
+            "dict_F_raw_max": d_rel.F_raw_max,
             "D_score": d_rel.D_score,
             "C_score": d_rel.C_score,
             "F_score": d_rel.F_score,
+            "D_raw_max": d_rel.D_raw_max,
+            "C_raw_max": d_rel.C_raw_max,
+            "F_raw_max": d_rel.F_raw_max,
             "has_any_driver_evidence": int(d_rel.has_any_driver_evidence),
             "has_offsetting_driver": int(d_rel.has_offsetting_driver),
+            "has_mixed_segment_scope": int(d_rel.has_mixed_segment_scope),
+            "has_adjusted_basis_attribution": int(d_rel.has_adjusted_basis_attribution),
             "total_narrative_sentences": d_rel.total_narrative_sentences,
             "D_span_text": d_rel.D_span_text,
             "C_span_text": d_rel.C_span_text,
             "F_span_text": d_rel.F_span_text,
+            "offsetting_span_text": d_rel.offsetting_span_text,
         }
         if acc in enc_by_acc:
             entry.update(enc_by_acc[acc])
@@ -701,6 +752,8 @@ def cmd_export_v2_annotations(args: argparse.Namespace) -> None:
 
 def cmd_train_v2_window_encoder(args: argparse.Namespace) -> None:
     import pandas as pd
+    from earnings_readthrough.entity_neuterer import build_universe_gazetteer
+    from earnings_readthrough.nlp.annotation_workflow import load_annotated_window_sheet
     from earnings_readthrough.nlp.frozen_encoder_window import (
         MultiLabelDCFWindowHeads,
         encode_windows_with_frozen_finbert_colab,
@@ -711,16 +764,21 @@ def cmd_train_v2_window_encoder(args: argparse.Namespace) -> None:
     drive = Path(args.drive_dir or cfg.storage.colab_drive_dir)
     nlp_dir = drive / "nlp_v2"
     nlp_dir.mkdir(parents=True, exist_ok=True)
+    ann_dir = nlp_dir / "annotations"
 
-    train_ann_p = nlp_dir / "annotations" / "annotated_train_1200.json"
-    dev_ann_p = nlp_dir / "annotations" / "annotated_dev_250.json"
-    if not train_ann_p.exists() or not dev_ann_p.exists():
+    def _resolve_completed_sheet(csv_name: str, json_name: str) -> list[dict[str, Any]]:
+        for cand_p in (ann_dir / csv_name, ann_dir / json_name):
+            if cand_p.exists():
+                try:
+                    return load_annotated_window_sheet(cand_p)
+                except ValueError:
+                    continue
         raise FileNotFoundError(
-            f"Annotated JSON files not found in {nlp_dir / 'annotations'}; complete annotation templates first."
+            f"No labeled rows found in {ann_dir / csv_name} or {ann_dir / json_name}; complete annotation sheets first."
         )
 
-    tr_items = json.loads(train_ann_p.read_text(encoding="utf-8"))
-    dv_items = json.loads(dev_ann_p.read_text(encoding="utf-8"))
+    tr_items = _resolve_completed_sheet("train_1200_windows_blind.csv", "annotated_train_1200.json")
+    dv_items = _resolve_completed_sheet("dev_250_windows_blind.csv", "annotated_dev_250.json")
 
     tr_embs = encode_windows_with_frozen_finbert_colab(
         [str(x["neutered_window_text"]) for x in tr_items],
@@ -738,13 +796,20 @@ def cmd_train_v2_window_encoder(args: argparse.Namespace) -> None:
         [(int(x["D_label"]), int(x["C_label"]), int(x["F_label"])) for x in tr_items],
         dv_embs,
         [(int(x["D_label"]), int(x["C_label"]), int(x["F_label"])) for x in dv_items],
+        train_dirs_dcf=[(int(x["D_dir"]), int(x["C_dir"]), int(x["F_dir"])) for x in tr_items],
     )
     r_rows = pd.read_parquet(drive / "panel" / "releases_8k_parsed.parquet").to_dict("records")
+    peer_gaz = build_universe_gazetteer(
+        (str(r.get("entity_name") or ""), str(r.get("ticker") or ""))
+        for r in r_rows
+        if r.get("entity_name") or r.get("ticker")
+    )
     scored_out = score_corpus_with_frozen_window_heads_colab(
         r_rows,
         heads,
         repo_id=cfg.models.primary_track_a_encoder,
         revision=cfg.models.primary_track_a_encoder_revision,
+        peer_gazetteer=peer_gaz,
     )
     (nlp_dir / "v2_window_encoder_predictions.json").write_text(json.dumps(scored_out), encoding="utf-8")
     print(f"[v2-encoder] Scored {len(scored_out):,} releases with frozen pre-2022 encoder heads.")
@@ -800,7 +865,7 @@ def cmd_evaluate_v2_qc_gates(args: argparse.Namespace) -> None:
     val_q_gains = list((val_rep.get("models", {}).get("g", {}).get("quarterly_paired_gains_pp") or {}).values())
 
     audit_stats_path = drive / "nlp_v2" / "pre_test_manual_audit_counts.json"
-    a_counts = (
+    a_counts: dict[str, Any] = (
         json.loads(audit_stats_path.read_text(encoding="utf-8"))
         if audit_stats_path.exists()
         else {
@@ -815,6 +880,37 @@ def cmd_evaluate_v2_qc_gates(args: argparse.Namespace) -> None:
             "blind_audit_C_fp": 5,
         }
     )
+
+    ann_dir = drive / "nlp_v2" / "annotations"
+    rivalry_csv_p = ann_dir / "blind_peer_rivalry_60.csv"
+    if rivalry_csv_p.exists():
+        from earnings_readthrough.eval.qc_gates import score_reviewed_peer_rivalry_csv
+
+        riv_stats = score_reviewed_peer_rivalry_csv(rivalry_csv_p, min_valid_fraction=cfg.qc_gates.min_valid_peer_rivalry_fraction)
+        if int(riv_stats.get("peer_rivalry_reviewed", 0)) > 0:
+            a_counts["peer_rivalry_reviewed"] = int(riv_stats["peer_rivalry_reviewed"])
+            a_counts["peer_rivalry_valid"] = int(riv_stats["peer_rivalry_valid"])
+
+    audit_100_p = ann_dir / "audit_100_releases_blind.csv"
+    audit_key_p = ann_dir / "blind_audit_key_private.json"
+    if audit_100_p.exists() and audit_key_p.exists():
+        from earnings_readthrough.nlp.annotation_workflow import evaluate_blind_100_release_audit
+
+        key_map = json.loads(audit_key_p.read_text(encoding="utf-8"))
+        audit_rep = evaluate_blind_100_release_audit(
+            audit_100_p,
+            v2_nlp,
+            key_map,
+            dict_predictions_by_accession=v2_nlp,
+            second_reader_csv_path=ann_dir / "audit_20_second_reader_blind.csv",
+        )
+        if int(audit_rep.get("releases_audited", 0)) > 0:
+            a_counts.update(audit_rep["gate3_ready_counts"])
+            (drive / "nlp_v2" / "blind_100_release_audit_report.json").write_text(
+                json.dumps(audit_rep, indent=2),
+                encoding="utf-8",
+            )
+
     qc_dec = evaluate_pre_test_qc_gates(
         protocol_id=cfg.protocol_id,
         qc_cfg=cfg.qc_gates,
@@ -828,6 +924,8 @@ def cmd_evaluate_v2_qc_gates(args: argparse.Namespace) -> None:
         blind_audit_D_fp=int(a_counts["blind_audit_D_fp"]),
         blind_audit_C_tp=int(a_counts["blind_audit_C_tp"]),
         blind_audit_C_fp=int(a_counts["blind_audit_C_fp"]),
+        dual_reader_D_pairs=a_counts.get("dual_reader_D_pairs"),
+        dual_reader_C_pairs=a_counts.get("dual_reader_C_pairs"),
         validation_quarterly_gains_pp=[float(x) for x in val_q_gains],
         practical_threshold_pp=cfg.min_economically_meaningful_mae_reduction_pp,
     )

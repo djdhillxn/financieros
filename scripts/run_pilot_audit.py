@@ -318,6 +318,7 @@ def run_v2_pilot_audit() -> dict[str, Any]:
         sub = subs_by_cik[cik]
         cf = cf_by_cik[cik]
         entity_name = str(sub.get("name", ticker))
+        hist_names = tuple(all_entity_names_for_cik(sub))
         sic_raw = sub.get("sic")
         sic_int = int(sic_raw) if (sic_raw and str(sic_raw).isdigit()) else 0
         min_yr = 2018 if q_label.startswith("2019") else 2023
@@ -378,6 +379,7 @@ def run_v2_pilot_audit() -> dict[str, Any]:
                     raw_8k_html=raw_8k,
                     entity_name=entity_name,
                     ticker=ticker,
+                    entity_aliases=hist_names,
                     peer_gazetteer=gazetteer,
                     reference_quarterly_revenue_usd=xrec.revenue_usd,
                 )
@@ -494,7 +496,9 @@ def run_v2_pilot_audit() -> dict[str, Any]:
             accession_number=eight_k_accn or "",
             entity_name=entity_name,
             ticker=ticker,
+            historical_names=hist_names,
             peer_gazetteer=gazetteer,
+            period_end=xrec.period_end,
         )
         attr_v2 = extract_release_attribution_dictionary_v2(
             prose,
@@ -503,7 +507,9 @@ def run_v2_pilot_audit() -> dict[str, Any]:
             headline_yoy_growth_pp=effective_yoy_pp,
             entity_name=entity_name,
             ticker=ticker,
+            historical_names=hist_names,
             peer_gazetteer=gazetteer,
+            period_end=xrec.period_end,
         )
         lm_sent = score_loughran_mcdonald_sentiment(prose)
 
@@ -513,6 +519,7 @@ def run_v2_pilot_audit() -> dict[str, Any]:
             (attr_v2.D_span_text, attr_v2.D_char_range),
             (attr_v2.C_span_text, attr_v2.C_char_range),
             (attr_v2.F_span_text, attr_v2.F_char_range),
+            (attr_v2.offsetting_span_text, attr_v2.offsetting_char_range),
         ):
             if span_txt and prose:
                 if prose[cs:ce] != span_txt:
@@ -564,11 +571,17 @@ def run_v2_pilot_audit() -> dict[str, Any]:
                 "F_score": attr_v2.F_score,
                 "has_offsetting_driver": bool(attr_v2.has_offsetting_driver),
                 "offsetting_D_score": attr_v2.offsetting_D_score,
+                "offsetting_C_score": attr_v2.offsetting_C_score,
                 "has_channel_inventory": bool(attr_v2.has_channel_inventory),
+                "has_mixed_segment_scope": bool(attr_v2.has_mixed_segment_scope),
+                "commentary_basis_differs_from_gaap": bool(
+                    chosen_parsed.commentary_basis_differs_from_gaap if chosen_parsed else False
+                ),
+                "has_adjusted_basis_attribution": bool(attr_v2.has_adjusted_basis_attribution),
                 "D_span_text": attr_v2.D_span_text,
                 "C_span_text": attr_v2.C_span_text,
                 "F_span_text": attr_v2.F_span_text,
-                "offsetting_span_text": attr_v2.D_span_text if (attr_v2.has_offsetting_driver and attr_v2.offsetting_D_score > 0) else "",
+                "offsetting_span_text": attr_v2.offsetting_span_text,
                 "lm_net_tone": round(lm_sent["lm_net_sentiment"], 4),
                 "exact_char_offsets_verified": offset_exact,
                 "safe_harbor_boilerplate_leaked": safe_harbor_leaked,

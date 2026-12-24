@@ -14,6 +14,7 @@ import math
 import re
 
 from earnings_readthrough.deacs_schema import DEACS_CHANNELS
+from earnings_readthrough.nlp.sentiment_lm import strip_non_gaap_methodology_tail
 
 _WORD_TOKEN_RE = re.compile(r"\b[a-z0-9][a-z0-9\-']*\b")
 
@@ -131,7 +132,7 @@ def score_dictionary_deacs_channels(prose_text: str | None) -> list[float]:
     if not prose_text:
         return [0.0] * len(DEACS_CHANNELS)
 
-    window = prose_text[:18000]
+    window = strip_non_gaap_methodology_tail(prose_text)[:18000]
     raw_segments = re.split(r"(?<=[\.\!\?])\s+|\n+", window)
 
     hit_polarities: dict[str, list[float]] = {c: [] for c in DEACS_CHANNELS}

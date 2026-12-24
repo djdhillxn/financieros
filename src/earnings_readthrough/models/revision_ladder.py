@@ -477,8 +477,20 @@ def attach_v2_attribution_signals_to_panel(
             c_dict = float(sig["dict_C_score"])
             f_dict = float(sig["dict_F_score"])
         elif prose:
+            from datetime import date as _date
+
+            pe_raw = str(sig.get("matched_period_end") or rc.get("period_end") or "")[:10]
+            pe_d = None
+            if len(pe_raw) == 10:
+                try:
+                    pe_d = _date.fromisoformat(pe_raw)
+                except ValueError:
+                    pe_d = None
             d_rel = extract_release_attribution_dictionary_v2(
-                str(prose), accession_number=acc, headline_yoy_growth_pp=src_yoy
+                str(prose),
+                accession_number=acc,
+                headline_yoy_growth_pp=src_yoy,
+                period_end=pe_d,
             )
             d_dict, c_dict, f_dict = d_rel.D_score, d_rel.C_score, d_rel.F_score
         else:
@@ -519,6 +531,25 @@ def attach_v2_attribution_signals_to_panel(
                 sig.get("has_offsetting_driver", d_rel.has_offsetting_driver if d_rel is not None else 0),
             )
         )
+        rc["source_has_mixed_segment_scope"] = int(
+            sig.get(
+                "enc_has_mixed_segment_scope",
+                sig.get("has_mixed_segment_scope", d_rel.has_mixed_segment_scope if d_rel is not None else 0),
+            )
+        )
+        rc["primary_source_basis_differs"] = int(
+            bool(rc.get("primary_source_basis_differs", 0))
+            or bool(sig.get("commentary_basis_differs_from_gaap", 0))
+            or bool(
+                sig.get(
+                    "enc_has_adjusted_basis_attribution",
+                    sig.get(
+                        "has_adjusted_basis_attribution",
+                        d_rel.has_adjusted_basis_attribution if d_rel is not None else 0,
+                    ),
+                )
+            )
+        )
         rc["source_total_sentences"] = int(
             sig.get(
                 "enc_total_narrative_sentences",
@@ -534,6 +565,12 @@ def attach_v2_attribution_signals_to_panel(
         )
         rc["source_F_span_text"] = str(
             sig.get("enc_F_span_text", sig.get("F_span_text", d_rel.F_span_text if d_rel is not None else ""))
+        )
+        rc["source_offsetting_span_text"] = str(
+            sig.get(
+                "enc_offsetting_span_text",
+                sig.get("offsetting_span_text", d_rel.offsetting_span_text if d_rel is not None else ""),
+            )
         )
         enriched.append(rc)
     return enriched

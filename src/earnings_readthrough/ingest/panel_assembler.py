@@ -1482,6 +1482,12 @@ def assemble_point_in_time_panel_tables(
                     "peer_as_announced_yoy_pp": round(peer_yoy, 4),
                     "peer_surprise_s_pp": s_j_pp,
                     "peer_log_prior_year_rev": round(math.log(max(r_j_lag4_usd or 1.0, 1.0)), 4),
+                    "growth_surprise_sign_mismatch": int(
+                        (peer_yoy > 0 and s_j_pp < 0) or (peer_yoy < 0 and s_j_pp > 0)
+                    ),
+                    "commentary_basis_differs_from_gaap": int(
+                        bool(rel_j.get("commentary_basis_differs_from_gaap", False)) if rel_j else False
+                    ),
                     "has_organic_wedge": has_org_wedge,
                     "organic_minus_gaap_wedge_pp": round(org_wedge, 4),
                 }
@@ -1550,6 +1556,8 @@ def assemble_point_in_time_panel_tables(
                 "primary_source_yoy_pp": p_first["peer_as_announced_yoy_pp"] if p_first else 0.0,
                 "primary_source_surprise_pp": p_first["peer_surprise_s_pp"] if p_first else 0.0,
                 "primary_source_log_prior_rev": p_first["peer_log_prior_year_rev"] if p_first else 0.0,
+                "primary_source_sign_mismatch": p_first["growth_surprise_sign_mismatch"] if p_first else 0,
+                "primary_source_basis_differs": p_first["commentary_basis_differs_from_gaap"] if p_first else 0,
                 "other_early_sic2_count": max(0, len(row_edges) - (1 if p_first else 0)),
                 "other_early_sic2_median_surprise_pp": 0.0,
                 "num_announced_tnic_peers": sum(1 for p in row_edges if p["w_tnic"] > 0),

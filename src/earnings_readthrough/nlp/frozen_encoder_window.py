@@ -1,21 +1,27 @@
 """Track A Frozen Dated Window Encoder (`FinBERT-5b0dae1` / `ChronoBERT-20201231`) + Logistic Heads.
 
 Follows the exact pre-2022 temporal-integrity design (Engelberg et al., 2026; Proposal Page 6):
-  1. Freezes Yang et al.'s 2021 FinBERT encoder pinned to git commit `5b0dae1` (or vintage
-     `manelalab/chrono-bert-v1-20201231`), mean-pooling content tokens on masked 3-sentence windows.
-  2. Fits L2-regularized multi-label logistic classification heads for `D`, `C`, and `F` via
-     Newton-Raphson IRLS (running identically in zero-dependency pure Python or NumPy!).
+  1. Enforces pre-2022 checkpoint provenance (`validate_track_a_encoder_vintage`), freezing Yang et al.'s
+     Sept 15, 2021 FinBERT encoder pinned to commit `5b0dae1` (or `manelalab/chrono-bert-v1-<=20211231`),
+     and mean-pooling **content tokens only** (excluding `[CLS]`, `[SEP]`, and `[PAD]` via
+     `special_tokens_mask`) on masked 3-sentence windows.
+  2. Fits L2-regularized multi-label logistic classification heads for `D`, `C`, and `F` (plus optional
+     learned window-polarity heads `dir_head_D/C/F`) via Newton-Raphson IRLS in pure Python or NumPy.
   3. Selects per-label probability thresholds `(tau_D, tau_C, tau_F)` maximizing development F1
      on disjoint-issuer 2017 windows.
-  4. Aggregates window scores per release via `aggregate_windows_to_release_v2` (max passing score,
-     concordant vs. offsetting split, and exact `[char_start, char_end]` span retention) with
-     ZERO test-time LLM dependency!
+  4. Resolves window-level driver polarity per label via clause-targeted polarity (`resolve_clause_targeted_polarity`
+     + optional learned polarity heads) rather than `clauses[0]`, preventing polarity inversion on
+     offsetting releases such as Caterpillar Q3 2019, and aggregates to `ReleaseAttributionV2` with
+     ZERO test-time LLM dependency.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
+import json
 import math
+import re
 from typing import Any
 
 from earnings_readthrough.attribution_schema import (
@@ -30,8 +36,7 @@ from earnings_readthrough.nlp.dictionary_attribution import (
     O_CHANNEL_INVENTORY_RE,
     O_FX_INORGANIC_RE,
     O_SUPPLY_CONSTRAINT_RE,
-    _clause_polarity,
-    _split_into_contrast_clauses,
+    resolve_clause_targeted_polarity,
 )
 from earnings_readthrough.nlp.window_segmenter import build_release_evidence_windows
 
@@ -39,6 +44,67 @@ try:
     import numpy as _np  # type: ignore[import-not-found]
 except ImportError:
     _np = None
+
+ALLOWED_FINBERT_2021_COMMIT_PREFIXES: tuple[str, ...] = (
+    "5b0dae1",  # Sept 15, 2021 ("Update config.json" - last 2021 commit of yiyanghkust/finbert-pretrain)
+    "9d1d55c",  # Sept 11, 2021
+    "4835db7",  # Aug 23, 2021
+    "fa7dbdf",  # Aug 23, 2021
+)
+
+POST_2021_DISALLOWED_TOKENS: tuple[str, ...] = (
+    "qwen",
+    "llama",
+    "mistral",
+    "gemma",
+    "deepseek",
+    "modernbert",
+    "gpt-4",
+    "deberta-v3",
+)
+
+
+def validate_track_a_encoder_vintage(
+    repo_id: str,
+    revision: str | None = "5b0dae1",
+    *,
+    enforce_pre_2022: bool = True,
+) -> None:
+    """Reject unpinned or post-2021 language-model checkpoints in Track A (Proposal Pages 2, 6, 10)."""
+    if not enforce_pre_2022:
+        return
+    low_repo = (repo_id or "").strip().lower()
+    if not low_repo:
+        raise ValueError("Track A encoder repo_id cannot be empty.")
+
+    for banned in POST_2021_DISALLOWED_TOKENS:
+        if banned in low_repo:
+            raise ValueError(f"Post-2021 model family '{banned}' is prohibited in Track A: {repo_id}")
+
+    m_chrono = re.search(r"chrono-bert-v\d+-(20\d{2})\d{4}", low_repo)
+    if m_chrono:
+        yr = int(m_chrono.group(1))
+        if yr >= 2022:
+            raise ValueError(
+                f"Track A requires a pre-2022 ChronoBERT checkpoint (<= 20211231), got year {yr}: {repo_id}"
+            )
+        return
+
+    if "finbert" in low_repo:
+        rev = (revision or "").strip().lower()
+        if not rev or rev in {"main", "master", "latest", "head"}:
+            raise ValueError(
+                f"Track A FinBERT ({repo_id}) must be pinned to a 2021 commit hash (e.g. '5b0dae1'), got revision={revision!r}."
+            )
+        if not any(rev.startswith(pref) for pref in ALLOWED_FINBERT_2021_COMMIT_PREFIXES):
+            raise ValueError(
+                f"Unverified FinBERT revision {revision!r} for Track A; expected 2021 commit in {ALLOWED_FINBERT_2021_COMMIT_PREFIXES}."
+            )
+        return
+
+    m_any_yr = re.search(r"\b(202[2-9])\b", low_repo)
+    if m_any_yr:
+        raise ValueError(f"Track A encoder appears dated {m_any_yr.group(1)} (>= 2022): {repo_id}")
 
 
 def _sigmoid_scalar(z: float) -> float:
@@ -196,12 +262,15 @@ def select_optimal_f1_threshold(
 
 @dataclass
 class MultiLabelDCFWindowHeads:
-    """Frozen-encoder multi-label classification heads for `(D, C, F)` with calibrated F1 thresholds."""
+    """Frozen-encoder multi-label classification & polarity heads for `(D, C, F)` with F1 thresholds."""
 
     l2_penalty: float = 0.25
     head_D: BinaryLogisticHead | None = None
     head_C: BinaryLogisticHead | None = None
     head_F: BinaryLogisticHead | None = None
+    dir_head_D: BinaryLogisticHead | None = None
+    dir_head_C: BinaryLogisticHead | None = None
+    dir_head_F: BinaryLogisticHead | None = None
     thresholds_: tuple[float, float, float] = (0.50, 0.50, 0.50)
     dev_metrics_: dict[str, dict[str, float]] | None = None
 
@@ -211,9 +280,13 @@ class MultiLabelDCFWindowHeads:
         train_labels_dcf: list[tuple[int, int, int]],
         dev_embs: list[list[float]] | None = None,
         dev_labels_dcf: list[tuple[int, int, int]] | None = None,
+        *,
+        train_dirs_dcf: list[tuple[int, int, int]] | None = None,
     ) -> MultiLabelDCFWindowHeads:
         n_tr = max(len(train_labels_dcf), 1)
         heads: list[BinaryLogisticHead] = []
+        dir_heads: list[BinaryLogisticHead | None] = [None, None, None]
+
         for col_idx in range(3):
             y_col = [int(lbl[col_idx]) for lbl in train_labels_dcf]
             pos = max(sum(y_col), 1)
@@ -221,7 +294,18 @@ class MultiLabelDCFWindowHeads:
             h = BinaryLogisticHead(l2_penalty=self.l2_penalty, pos_weight=pw).fit(train_embs, y_col)
             heads.append(h)
 
+            if train_dirs_dcf is not None and len(train_dirs_dcf) == len(train_embs):
+                signed_x: list[list[float]] = []
+                signed_y: list[int] = []
+                for emb_row, lbl_t, dir_t in zip(train_embs, train_labels_dcf, train_dirs_dcf):
+                    if int(lbl_t[col_idx]) > 0 and int(dir_t[col_idx]) in {-1, 1}:
+                        signed_x.append(emb_row)
+                        signed_y.append(1 if int(dir_t[col_idx]) > 0 else 0)
+                if len(signed_y) >= 4 and (0 < sum(signed_y) < len(signed_y)):
+                    dir_heads[col_idx] = BinaryLogisticHead(l2_penalty=self.l2_penalty).fit(signed_x, signed_y)
+
         self.head_D, self.head_C, self.head_F = heads[0], heads[1], heads[2]
+        self.dir_head_D, self.dir_head_C, self.dir_head_F = dir_heads[0], dir_heads[1], dir_heads[2]
 
         if dev_embs and dev_labels_dcf:
             taus: list[float] = []
@@ -244,6 +328,21 @@ class MultiLabelDCFWindowHeads:
         pf = self.head_F.predict_proba(window_embs)
         return list(zip(pd, pc, pf))
 
+    def _resolve_dir_with_optional_head(
+        self,
+        sentence: str,
+        label: str,
+        dir_head: BinaryLogisticHead | None,
+        window_emb: list[float],
+    ) -> tuple[int, bool]:
+        clause_dir, intra_off = resolve_clause_targeted_polarity(sentence, label)
+        if clause_dir != 0:
+            return clause_dir, intra_off
+        if dir_head is not None:
+            p_pos = dir_head.predict_proba([window_emb])[0]
+            return (1 if p_pos >= 0.5 else -1), intra_off
+        return (-1 if label == "F" else 0), intra_off
+
     def score_release_from_window_embeddings(
         self,
         *,
@@ -256,11 +355,11 @@ class MultiLabelDCFWindowHeads:
         elig_windows = [w for w in all_windows if w.is_eligible_sales_window]
         probs_dcf = self.predict_window_probs(elig_window_embs)
         scored: list[WindowAttributionScore] = []
-        for w, (pd, pc, pf) in zip(elig_windows, probs_dcf):
+        for w, w_emb, (pd, pc, pf) in zip(elig_windows, elig_window_embs, probs_dcf):
             s = w.center_sentence
-            clauses = _split_into_contrast_clauses(s)
-            base_dir = _clause_polarity(clauses[0][2], clauses[0][3], default_neg=False) or _clause_polarity(s)
-            f_dir = _clause_polarity(s, default_neg=True)
+            d_dir, d_intra = self._resolve_dir_with_optional_head(s, "D", self.dir_head_D, w_emb)
+            c_dir, c_intra = self._resolve_dir_with_optional_head(s, "C", self.dir_head_C, w_emb)
+            f_dir, f_intra = self._resolve_dir_with_optional_head(s, "F", self.dir_head_F, w_emb)
             scored.append(
                 WindowAttributionScore(
                     window_id=w.window_id,
@@ -271,12 +370,15 @@ class MultiLabelDCFWindowHeads:
                     D_prob=round(float(pd), 5),
                     C_prob=round(float(pc), 5),
                     F_prob=round(float(pf), 5),
-                    D_dir=base_dir,
-                    C_dir=base_dir,
+                    D_dir=d_dir,
+                    C_dir=c_dir,
                     F_dir=f_dir,
                     has_channel_inventory=bool(O_CHANNEL_INVENTORY_RE.search(s)),
                     has_fx_or_inorganic=bool(O_FX_INORGANIC_RE.search(s)),
                     has_supply_constraint=bool(O_SUPPLY_CONSTRAINT_RE.search(s)),
+                    has_intra_sentence_D_offset=d_intra,
+                    has_intra_sentence_C_offset=c_intra,
+                    has_intra_sentence_F_offset=f_intra,
                 )
             )
         return aggregate_windows_to_release_v2(
@@ -290,6 +392,29 @@ class MultiLabelDCFWindowHeads:
         )
 
 
+def mean_pool_content_tokens_exclude_special(
+    last_hidden_state: Any,
+    attention_mask: Any,
+    special_tokens_mask: Any | None = None,
+) -> Any:
+    """Mean-pool content tokens strictly excluding `[CLS]`, `[SEP]`, and `[PAD]` (Proposal Page 6)."""
+    import torch
+    import torch.nn.functional as F
+
+    attn = attention_mask.to(torch.long)
+    if special_tokens_mask is not None:
+        spec = special_tokens_mask.to(torch.long)
+        content_bits = attn * (1 - spec)
+        row_counts = content_bits.sum(dim=1, keepdim=True)
+        eff_bits = torch.where(row_counts > 0, content_bits, attn)
+    else:
+        eff_bits = attn
+
+    mask = eff_bits.unsqueeze(-1).to(last_hidden_state.dtype)
+    pooled = (last_hidden_state * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1.0)
+    return F.normalize(pooled.float(), p=2, dim=-1)
+
+
 def encode_windows_with_frozen_finbert_colab(
     texts: list[str],
     repo_id: str = "yiyanghkust/finbert-pretrain",
@@ -297,12 +422,14 @@ def encode_windows_with_frozen_finbert_colab(
     batch_size: int = 64,
     max_length: int = 192,
     device: str | None = None,
+    *,
+    enforce_pre_2022_track_a: bool = True,
 ) -> list[list[float]]:
     """Mean-pool content tokens using a strictly frozen pre-2022 encoder (`FinBERT-5b0dae1` or `ChronoBERT-20201231`)."""
+    validate_track_a_encoder_vintage(repo_id, revision, enforce_pre_2022=enforce_pre_2022_track_a)
     if not texts:
         return []
     import torch
-    import torch.nn.functional as F
     from transformers import AutoModel, AutoTokenizer
 
     eff_dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -324,14 +451,19 @@ def encode_windows_with_frozen_finbert_colab(
                 padding=True,
                 truncation=True,
                 max_length=max_length,
+                return_special_tokens_mask=True,
                 return_tensors="pt",
-            ).to(eff_dev)
-            out = mdl(**enc)
-            last_h = out.last_hidden_state.float()
-            # Exclude [CLS]/[SEP]/padding when special_tokens_mask is available; otherwise attention_mask
-            mask = enc["attention_mask"].unsqueeze(-1).float()
-            pooled = (last_h * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1.0)
-            normed = F.normalize(pooled, p=2, dim=-1)
+            )
+            spec_mask = enc.pop("special_tokens_mask", None)
+            enc_dev = {k: v.to(eff_dev) for k, v in enc.items()}
+            if spec_mask is not None:
+                spec_mask = spec_mask.to(eff_dev)
+            out = mdl(**enc_dev)
+            normed = mean_pool_content_tokens_exclude_special(
+                out.last_hidden_state,
+                enc_dev["attention_mask"],
+                spec_mask,
+            )
             all_vecs.extend(normed.cpu().tolist())
 
     return all_vecs
@@ -344,22 +476,41 @@ def score_corpus_with_frozen_window_heads_colab(
     repo_id: str = "yiyanghkust/finbert-pretrain",
     revision: str | None = "5b0dae1",
     peer_gazetteer: UniverseEntityGazetteer | None = None,
+    enforce_pre_2022_track_a: bool = True,
 ) -> list[dict[str, Any]]:
     """Segment every release into eligible sales windows, batch-encode with frozen pre-2022 FinBERT,
     and aggregate to release-level `ReleaseAttributionV2` records with exact span offsets.
     """
+    validate_track_a_encoder_vintage(repo_id, revision, enforce_pre_2022=enforce_pre_2022_track_a)
     windows_by_rel: list[list[EvidenceWindow]] = []
     flat_elig_texts: list[str] = []
     elig_slices: list[tuple[int, int]] = []
 
     for r in releases_rows:
+        hist_names: tuple[str, ...] = ()
+        raw_hist = r.get("all_historical_names_json")
+        if raw_hist and isinstance(raw_hist, str):
+            try:
+                hist_names = tuple(str(x) for x in json.loads(raw_hist) if x)
+            except json.JSONDecodeError:
+                hist_names = ()
+        pe_raw = str(r.get("matched_period_end") or "")[:10]
+        pe_d: date | None = None
+        if len(pe_raw) == 10:
+            try:
+                pe_d = date.fromisoformat(pe_raw)
+            except ValueError:
+                pe_d = None
+
         wins = build_release_evidence_windows(
             str(r.get("clean_narrative") or ""),
             accession_number=str(r.get("accession_number") or ""),
             entity_name=str(r.get("entity_name") or ""),
             ticker=str(r.get("ticker") or ""),
+            historical_names=hist_names,
             peer_gazetteer=peer_gazetteer,
             mask_numbers=True,
+            period_end=pe_d,
         )
         windows_by_rel.append(wins)
         s_idx = len(flat_elig_texts)
@@ -369,13 +520,20 @@ def score_corpus_with_frozen_window_heads_colab(
         elig_slices.append((s_idx, len(flat_elig_texts)))
 
     flat_embs = encode_windows_with_frozen_finbert_colab(
-        flat_elig_texts, repo_id=repo_id, revision=revision
+        flat_elig_texts,
+        repo_id=repo_id,
+        revision=revision,
+        enforce_pre_2022_track_a=enforce_pre_2022_track_a,
     )
 
     results: list[dict[str, Any]] = []
     for r, wins, (s_i, e_i) in zip(releases_rows, windows_by_rel, elig_slices):
         raw_yoy = r.get("ex99_table_yoy_pp")
-        yoy_val = float(raw_yoy) if (raw_yoy is not None and not (isinstance(raw_yoy, float) and math.isnan(raw_yoy))) else None
+        yoy_val = (
+            float(raw_yoy)
+            if (raw_yoy is not None and not (isinstance(raw_yoy, float) and math.isnan(raw_yoy)))
+            else None
+        )
         rel_attr = heads.score_release_from_window_embeddings(
             cik=str(r.get("cik") or ""),
             accession_number=str(r.get("accession_number") or ""),
