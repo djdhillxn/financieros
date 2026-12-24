@@ -77,6 +77,7 @@ def evaluate_pre_test_qc_gates(
     dual_reader_C_pairs: tuple[list[int], list[int]] | None = None,
     validation_quarterly_gains_pp: list[float] | None = None,
     practical_threshold_pp: float = 0.10,
+    peer_tightening_audit: dict[str, Any] | None = None,
 ) -> PreTestQCDecision:
     """Evaluate Gates 1-4 strictly on pre-test development/validation data and lock test specification."""
     # --- Gate 1: Filing & Timing Accuracy ---
@@ -98,14 +99,19 @@ def evaluate_pre_test_qc_gates(
     # --- Gate 2: Peer Validity ---
     req_peer_ratio = qc_cfg.min_peer_rivalry_valid_pairs / max(qc_cfg.peer_rivalry_sample_size, 1)
     p_ratio = (peer_rivalry_valid / peer_rivalry_reviewed) if peer_rivalry_reviewed > 0 else 0.0
-    g2_pass = peer_rivalry_reviewed > 0 and p_ratio >= req_peer_ratio - 1e-9
-    g2_rep = {
+    tightening_steps_ok = True
+    if peer_tightening_audit is not None:
+        tightening_steps_ok = int(peer_tightening_audit.get("tightening_steps_used", 0)) <= 1
+    g2_pass = peer_rivalry_reviewed > 0 and p_ratio >= req_peer_ratio - 1e-9 and tightening_steps_ok
+    g2_rep: dict[str, Any] = {
         "passed": g2_pass,
         "pairs_reviewed": peer_rivalry_reviewed,
         "valid_shared_market_pairs": peer_rivalry_valid,
         "valid_fraction": round(p_ratio, 4),
         "required_fraction": round(req_peer_ratio, 4),
     }
+    if peer_tightening_audit is not None:
+        g2_rep["single_step_tightening_audit"] = dict(peer_tightening_audit)
 
     # --- Count distinct positive source releases in pre-test estimation/validation panel ---
     dev_only = [r for r in dev_enriched_rows if str(r.get("split_name")) in {"train", "validation"}]

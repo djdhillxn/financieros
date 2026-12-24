@@ -32,7 +32,8 @@ from earnings_readthrough.ex99_parser import (
 )
 from earnings_readthrough.ingest.item1_parser import (
     extract_10k_cover_page_sic_from_text,
-    extract_10k_item1_from_text,
+    extract_10k_item1_with_meta_from_text,
+    parse_10k_html_prose_without_grids,
 )
 
 
@@ -186,11 +187,17 @@ async def fetch_10k_item1_corpus_async(
                 url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{accn_nodash}/{pdoc}"
                 raw_html, status = await _fetch_url_text(session, url, limiter)
                 item1_txt: str | None = None
+                item1_method = "none"
                 cover_sic: int | None = None
                 if raw_html:
-                    clean_10k_txt, _ = parse_html_document(raw_html)
-                    item1_txt = extract_10k_item1_from_text(clean_10k_txt)
-                    cover_sic = extract_10k_cover_page_sic_from_text(clean_10k_txt)
+                    grid_free_10k = parse_10k_html_prose_without_grids(raw_html)
+                    item1_txt, item1_method = extract_10k_item1_with_meta_from_text(grid_free_10k)
+                    if item1_txt is None:
+                        full_10k_txt, _ = parse_html_document(raw_html)
+                        item1_txt, item1_method = extract_10k_item1_with_meta_from_text(full_10k_txt)
+                        cover_sic = extract_10k_cover_page_sic_from_text(full_10k_txt)
+                    else:
+                        cover_sic = extract_10k_cover_page_sic_from_text(grid_free_10k)
                 hdr_sic = int(row.get("sic") or 0)
                 return {
                     "cik": str(row["cik"]),
@@ -207,6 +214,7 @@ async def fetch_10k_item1_corpus_async(
                     "filing_date": str(row["filing_date"]),
                     "acceptance_et": str(row["acceptance_et"]),
                     "fetch_status": status,
+                    "item1_extraction_method": item1_method,
                     "item1_text": item1_txt,
                     "item1_char_len": len(item1_txt) if item1_txt else 0,
                 }

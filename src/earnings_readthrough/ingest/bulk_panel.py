@@ -461,6 +461,28 @@ def match_post_period_8k_and_periodic(
     return main_8k, prelim_dt, main_periodic
 
 
+def match_latest_10k_pit(
+    filings: list[dict[str, Any]],
+    as_of_date: date,
+    max_age_days: int | None = 548,
+) -> dict[str, Any] | None:
+    """Return the latest full Form 10-K (excluding partial 10-K/A amendments) filed on or before `as_of_date`."""
+    min_d = (as_of_date - timedelta(days=max_age_days)) if max_age_days is not None else date(1900, 1, 1)
+    best: dict[str, Any] | None = None
+    best_key: tuple[str, str] = ("", "")
+    for fl in filings:
+        if str(fl.get("form") or "") != "10-K" or not fl.get("primaryDocument"):
+            continue
+        fdate = _as_date(fl.get("filingDate"))
+        if fdate is None or fdate > as_of_date or fdate < min_d:
+            continue
+        k = (str(fl.get("filingDate") or ""), str(fl.get("acceptanceDateTime") or ""))
+        if best is None or k >= best_key:
+            best = fl
+            best_key = k
+    return best
+
+
 def build_firm_quarters_for_cik(
     cik10: str,
     main_sub: dict[str, Any],

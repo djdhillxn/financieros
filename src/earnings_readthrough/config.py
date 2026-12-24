@@ -40,6 +40,10 @@ class GraphConfig:
     anonymize_names_and_tickers: bool = True
     peer_sic_scope: str = "same_sic2"  # "same_sic2" | "unconstrained_tnic"
     top_k_peers: int = 5
+    min_raw_cosine: float = 0.0
+    min_shared_terms: int = 0
+    tightened_min_raw_cosine: float = 0.08
+    tightened_min_shared_terms: int = 2
 
 
 @dataclass(frozen=True)
@@ -352,6 +356,10 @@ def load_protocol(path: str | Path) -> ProtocolConfig:
             )
         ),
         top_k_peers=int(g_raw.get("top_k_peers", models.top_k_peers)),
+        min_raw_cosine=float(g_raw.get("min_raw_cosine", 0.0)),
+        min_shared_terms=int(g_raw.get("min_shared_terms", 0)),
+        tightened_min_raw_cosine=float(g_raw.get("tightened_min_raw_cosine", 0.08)),
+        tightened_min_shared_terms=int(g_raw.get("tightened_min_shared_terms", 2)),
     )
     qc_raw = raw.get("qc_gates", {})
     qc_gates = QCGatesConfig(

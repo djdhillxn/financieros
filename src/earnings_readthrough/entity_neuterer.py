@@ -77,12 +77,18 @@ LEGAL_SUFFIX_TOKENS = frozenset(
     }
 )
 
-# Industry descriptors that follow a distinctive brand root (e.g., "Delta Air Lines" -> "Delta")
+# Industry descriptors that follow a distinctive brand root (e.g., "Delta Air Lines" -> "Delta", "Allison Transmission" -> "Allison")
 INDUSTRY_TAIL_PHRASES: tuple[str, ...] = (
     "air lines",
     "airlines",
     "airways",
     "mexican grill",
+    "medical devices",
+    "medical systems",
+    "industrial technologies",
+    "motion technologies",
+    "power solutions",
+    "micro devices",
     "restaurants",
     "restaurant",
     "brands",
@@ -100,9 +106,30 @@ INDUSTRY_TAIL_PHRASES: tuple[str, ...] = (
     "diagnostics",
     "healthcare",
     "medical",
+    "orthopaedics",
+    "orthopedics",
+    "vascular",
+    "dental",
+    "oncology",
     "semiconductors",
     "semiconductor",
-    "micro devices",
+    "transmissions",
+    "transmission",
+    "machinery",
+    "equipment",
+    "manufacturing",
+    "automation",
+    "robotics",
+    "aerospace",
+    "aviation",
+    "defense",
+    "automotive",
+    "vehicles",
+    "controls",
+    "sensors",
+    "optics",
+    "photonics",
+    "lasers",
     "instruments",
     "technologies",
     "technology",
@@ -113,6 +140,18 @@ INDUSTRY_TAIL_PHRASES: tuple[str, ...] = (
     "networks",
     "communications",
     "electronics",
+    "electrical",
+    "electric",
+    "power",
+    "computers",
+    "computer",
+    "computing",
+    "storage",
+    "memory",
+    "displays",
+    "display",
+    "analytical",
+    "measurement",
     "enterprises",
     "international",
     "worldwide",
@@ -164,6 +203,23 @@ GENERIC_OR_GEO_SINGLE_WORDS = frozenset(
         "applied",
         "analog",
         "digital",
+        "silicon",
+        "carbon",
+        "lithium",
+        "copper",
+        "steel",
+        "titanium",
+        "optical",
+        "thermal",
+        "precision",
+        "commercial",
+        "industrial",
+        "scientific",
+        "medical",
+        "surgical",
+        "clinical",
+        "diagnostic",
+        "electronic",
         "global",
         "universal",
         "consolidated",
@@ -490,24 +546,34 @@ def _strip_legal_suffixes(raw_name: str) -> str:
             last_norm = re.sub(r"[^a-z]", "", parts[-1].lower())
             if last_norm in LEGAL_SUFFIX_TOKENS:
                 s = " ".join(parts[:-1]).rstrip(" ,.;")
+                # Also strip trailing '&' or 'and' from '& CO' / 'AND COMPANY' (e.g. 'BECTON DICKINSON & CO', 'DEERE & CO')
+                sub_parts = s.split()
+                if len(sub_parts) >= 2 and sub_parts[-1].lower() in {"&", "and"}:
+                    s = " ".join(sub_parts[:-1]).rstrip(" ,.;")
                 changed = True
     return s.strip()
 
 
 def _strip_industry_tails(core_name: str) -> str:
-    """Strip trailing industry descriptors ('Delta Air Lines' -> 'Delta', 'Abbott Laboratories' -> 'Abbott')."""
+    """Strip trailing industry descriptors ('Delta Air Lines' -> 'Delta', 'Allison Transmission' -> 'Allison')."""
     s = core_name.strip()
-    lower = s.lower()
-    for tail in INDUSTRY_TAIL_PHRASES:
-        if lower.endswith(" " + tail):
-            cand = s[: -(len(tail) + 1)].rstrip(" ,.;-&")
-            if cand:
-                return cand
+    for _ in range(2):
+        lower = s.lower()
+        changed = False
+        for tail in INDUSTRY_TAIL_PHRASES:
+            if lower.endswith(" " + tail):
+                cand = s[: -(len(tail) + 1)].rstrip(" ,.;-&")
+                if cand:
+                    s = cand
+                    changed = True
+                    break
+        if not changed:
+            break
     return s
 
 
 def _apostrophe_regex_for_alias(alias: str) -> str:
-    """Build regex matching straight/curly/omitted apostrophes (e.g. MCDONALDS / Wendy's)."""
+    """Build regex matching straight/curly/omitted apostrophes and attached trademark markers (e.g. onsemiTM, ®)."""
     norm = alias.replace("’", "'")
     tokens = norm.split()
     pat_tokens: list[str] = []
@@ -519,16 +585,17 @@ def _apostrophe_regex_for_alias(alias: str) -> str:
             len(tok) >= 6
             and tok.isalpha()
             and tok[-1].lower() == "s"
-            and not tok.lower().endswith(("ss", "is", "us", "os", "ics", "ems", "ces", "tes", "nes", "les", "res", "lines", "brands", "labs", "foods", "stores", "systems", "devices", "instruments", "airlines"))
+            and not tok.lower().endswith(("ss", "is", "us", "os", "ics", "ems", "ces", "tes", "nes", "les", "res", "lines", "brands", "labs", "foods", "stores", "systems", "devices", "instruments", "airlines", "transmissions"))
         ):
             # SEC strips apostrophes in possessive brand names like MCDONALDS, LOWES, MACYS, DOMINOS, KOHLS
             stem = re.escape(tok[:-1])
             pat_tokens.append(rf"{stem}['’]?s")
         else:
             pat_tokens.append(re.escape(tok))
-    joined = r"\s+".join(pat_tokens)
+    joined = r"(?:,\s*|\s+)".join(pat_tokens)
+    tm_suffix = r"(?:[™®℠]|\((?:R|TM|SM)\)|(?-i:TM|SM))?"
     left_b = r"\b" if norm[0].isalnum() else ""
-    right_b = r"\b" if norm[-1].isalnum() else ""
+    right_b = rf"{tm_suffix}\b" if norm[-1].isalnum() else ""
     return rf"{left_b}{joined}{right_b}"
 
 
@@ -558,6 +625,24 @@ def extract_self_aliases_and_patterns(
             if len(core_words) >= 2 or core.lower() not in GENERIC_OR_GEO_SINGLE_WORDS:
                 if len(core_words) >= 2 or include_ambiguous_self_root or core.lower() not in SELF_ONLY_AMBIGUOUS_BRANDS:
                     case_insensitive_aliases.add(core)
+                    if re.search(r"(?:&|\band\b)\s*co(?:mpany|\.?)\b", ename, re.IGNORECASE):
+                        case_insensitive_aliases.add(f"{core} and Company")
+                        case_insensitive_aliases.add(f"{core} & Company")
+
+            # If opening prose writes comma-separated founder surnames ("Becton, Dickinson"), also mask the first surname
+            if (
+                include_ambiguous_self_root
+                and len(core_words) == 2
+                and header_sample
+                and re.search(
+                    rf"\b{re.escape(core_words[0])}\s*,\s*{re.escape(core_words[1])}\b",
+                    header_sample[:2500],
+                    re.IGNORECASE,
+                )
+            ):
+                w0_low = core_words[0].lower()
+                if len(w0_low) >= 4 and w0_low not in GENERIC_OR_GEO_SINGLE_WORDS and w0_low not in SELF_ONLY_AMBIGUOUS_BRANDS:
+                    case_insensitive_aliases.add(core_words[0])
 
             # Collapsed brand variant (e.g. "ON SEMICONDUCTOR" -> "onsemi", "Service Now" -> "ServiceNow")
             if len(core_words) == 2 and core_words[1].lower().startswith("semiconductor"):
@@ -573,7 +658,22 @@ def extract_self_aliases_and_patterns(
                         if root_low == "yum":
                             case_insensitive_aliases.add("Yum!")
 
-    # Discover explicit brand/acronym nicknames introduced in the opening header right before (NYSE: TKR) / (Nasdaq: TKR)
+    # Discover explicit brand/acronym nicknames introduced in the opening header
+    if header_sample:
+        head = header_sample[:2500]
+        for m_def in re.finditer(
+            r"(?:referred\s+to\s+(?:herein\s+)?as|hereinafter\s+referred\s+to\s+as)\s+[“\"']([A-Z][A-Za-z0-9&\-\.]{1,15})[”\"']",
+            head,
+            re.IGNORECASE,
+        ):
+            defined_nick = m_def.group(1).strip()
+            if defined_nick.isupper() and len(defined_nick) >= 2:
+                if defined_nick not in AMBIGUOUS_UPPERCASE_TICKERS:
+                    case_sensitive_tokens.add(defined_nick)
+            elif len(defined_nick) >= 3 and defined_nick.lower() not in GENERIC_OR_GEO_SINGLE_WORDS:
+                if include_ambiguous_self_root or defined_nick.lower() not in SELF_ONLY_AMBIGUOUS_BRANDS:
+                    case_insensitive_aliases.add(defined_nick)
+
     if header_sample and tkr:
         head = header_sample[:2000]
         # e.g., "Texas Instruments Incorporated (TI) (Nasdaq: TXN)" or "onsemi (the “Company”) (Nasdaq: ON)"
@@ -609,9 +709,15 @@ def extract_self_aliases_and_patterns(
 
     # Handle ticker symbol carefully (NEVER case-insensitive!)
     if tkr and len(tkr) >= 2 and not tkr.startswith("CIK"):
-        # Always mask "(NYSE: TKR)" / "(Nasdaq: TKR)" exchange tags for ALL tickers (including ON, NOW)
+        # Always mask "(NYSE: TKR)" / "(Nasdaq: TKR)" / "trading symbol 'TKR'" exchange contexts for ALL tickers
         compiled.append(
             re.compile(rf"\(\s*(?:NYSE|Nasdaq|NASDAQ)\s*:\s*{re.escape(tkr)}\s*\)")
+        )
+        compiled.append(
+            re.compile(
+                rf"\b(?:(?:ticker|trading)\s+symbol(?:\s+is)?)\s*[“\"']?{re.escape(tkr)}[”\"']?(?=\W|$)",
+                re.IGNORECASE,
+            )
         )
         if tkr not in AMBIGUOUS_UPPERCASE_TICKERS:
             case_sensitive_tokens.add(tkr)

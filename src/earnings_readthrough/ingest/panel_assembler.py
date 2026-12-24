@@ -108,28 +108,115 @@ def precompute_monthly_pit_graphs(
     item1_rows: list[dict[str, Any]],
     cfg: ProtocolConfig,
     use_scipy_if_available: bool = True,
+    *,
+    excluded_duplicate_ciks: set[str] | None = None,
+    dereg_date_by_cik: dict[str, date] | None = None,
+    family_ciks_by_cik: dict[str, set[str]] | None = None,
 ) -> dict[str, PointInTimeGraphSnapshot]:
     """Build monthly OpenTNIC-PIT graph snapshots for all unique cutoffs, deduplicating unchanged 10-K sets."""
-    sic_by_cik: dict[str, int] = {}
+    eff_dup_ciks: set[str] = set(excluded_duplicate_ciks or ())
+    eff_dereg_by_cik: dict[str, date] = dict(dereg_date_by_cik or {})
+    eff_family_ciks: dict[str, set[str]] = {
+        k: set(v) for k, v in (family_ciks_by_cik or {}).items()
+    }
+
+    pre_active_u: list[dict[str, Any]] = []
+    for raw_u in universe_rows:
+        u_cik = str(raw_u["cik"])
+        parent_pre = raw_u.get("corporate_family_duplicate_of_cik") or raw_u.get("duplicate_of_cik")
+        if parent_pre is not None and str(parent_pre).strip() and not _is_nan_or_none(parent_pre):
+            par_cik = str(parent_pre).strip()
+            eff_dup_ciks.add(u_cik)
+            eff_family_ciks.setdefault(par_cik, set()).add(u_cik)
+            eff_family_ciks.setdefault(u_cik, set()).add(par_cik)
+        else:
+            pre_active_u.append(raw_u)
+
+    if excluded_duplicate_ciks is None and cfg.universe.deduplicate_corporate_families and pre_active_u:
+        _, auto_dups = deduplicate_corporate_family_rows(pre_active_u)
+        for dup_u in auto_dups:
+            d_cik = str(dup_u["cik"])
+            p_cik = str(dup_u.get("corporate_family_duplicate_of_cik") or dup_u.get("duplicate_of_cik") or "")
+            eff_dup_ciks.add(d_cik)
+            if p_cik:
+                eff_family_ciks.setdefault(p_cik, set()).add(d_cik)
+                eff_family_ciks.setdefault(d_cik, set()).add(p_cik)
+
+    base_sic_by_cik: dict[str, int] = {}
+    sic_timeline_by_cik: dict[str, list[tuple[str, int]]] = {}
     unique_cutoffs: set[date] = set()
     for u in universe_rows:
-        sic_by_cik[str(u["cik"])] = int(u["sic"])
-        pe = date.fromisoformat(str(u["period_end"])[:10])
+        cik_u = str(u["cik"])
+        sic_u = int(u["sic"])
+        pe_str = str(u["period_end"])[:10]
+        pe = date.fromisoformat(pe_str)
+        base_sic_by_cik.setdefault(cik_u, sic_u)
+        sic_timeline_by_cik.setdefault(cik_u, []).append((pe_str, sic_u))
+        dd = _parse_opt_date(u.get("terminal_deregistration_date") or u.get("deregistration_date_pit"))
+        if dd is not None:
+            prev_dd = eff_dereg_by_cik.get(cik_u)
+            if prev_dd is None or dd < prev_dd:
+                eff_dereg_by_cik[cik_u] = dd
         unique_cutoffs.add(monthly_pit_graph_cutoff(pe))
         unique_cutoffs.add(canonical_calendar_quarter_cutoff(pe))
+
+    for tl in sic_timeline_by_cik.values():
+        tl.sort(key=lambda x: x[0])
+
+    item1_sic_timeline_by_cik: dict[str, list[tuple[str, int]]] = {}
+    for i_row in item1_rows:
+        i_cik = str(i_row.get("cik") or "")
+        i_fdate = str(i_row.get("filing_date") or "")[:10]
+        raw_cov_sic = i_row.get("cover_page_sic") or i_row.get("sic") or 0
+        try:
+            cov_sic = int(raw_cov_sic) if raw_cov_sic else 0
+        except (TypeError, ValueError):
+            cov_sic = 0
+        if i_cik and i_fdate and cov_sic > 0:
+            if i_cik not in base_sic_by_cik:
+                base_sic_by_cik[i_cik] = cov_sic
+            item1_sic_timeline_by_cik.setdefault(i_cik, []).append((i_fdate, cov_sic))
+    for itl in item1_sic_timeline_by_cik.values():
+        itl.sort(key=lambda x: x[0])
 
     max_age = cfg.graph.max_10k_age_days
     ngram_max = cfg.graph.ngram_max
     peer_scope = cfg.graph.peer_sic_scope
     anon_names = cfg.graph.anonymize_names_and_tickers
+    min_cos = cfg.graph.min_raw_cosine
+    min_shared = cfg.graph.min_shared_terms
 
     graph_by_cutoff_iso: dict[str, PointInTimeGraphSnapshot] = {}
-    snap_by_fingerprint: dict[tuple[tuple[str, str], ...], PointInTimeGraphSnapshot] = {}
+    snap_by_fingerprint: dict[
+        tuple[tuple[tuple[str, str], ...], tuple[tuple[str, int], ...]],
+        PointInTimeGraphSnapshot,
+    ] = {}
 
     for cutoff in sorted(unique_cutoffs):
         c_iso = cutoff.isoformat()
-        fp = extract_active_10k_fingerprint(item1_rows, cutoff, max_10k_age_days=max_age)
-        cached = snap_by_fingerprint.get(fp)
+        min_iso = (cutoff - timedelta(days=max_age)).isoformat() if max_age is not None else "0000-01-01"
+        excluded_at_cutoff = set(eff_dup_ciks) | {
+            c for c, dd in eff_dereg_by_cik.items() if dd <= cutoff
+        }
+
+        sic_at_cutoff = dict(base_sic_by_cik)
+        for cik_s, tl in sic_timeline_by_cik.items():
+            known_sics = [s_val for pe_s, s_val in tl if pe_s <= c_iso]
+            sic_at_cutoff[cik_s] = known_sics[-1] if known_sics else tl[0][1]
+        for cik_s, itl in item1_sic_timeline_by_cik.items():
+            active_cov = [s_val for fd_s, s_val in itl if min_iso <= fd_s <= c_iso]
+            if active_cov:
+                sic_at_cutoff[cik_s] = active_cov[-1]
+
+        fp = extract_active_10k_fingerprint(
+            item1_rows,
+            cutoff,
+            max_10k_age_days=max_age,
+            excluded_ciks=excluded_at_cutoff,
+        )
+        sic_fp = tuple((c, sic_at_cutoff.get(c, 0)) for c, _ in fp)
+        cache_key = (fp, sic_fp)
+        cached = snap_by_fingerprint.get(cache_key)
         if cached is not None:
             graph_by_cutoff_iso[c_iso] = PointInTimeGraphSnapshot(
                 as_of_date=c_iso,
@@ -144,7 +231,7 @@ def precompute_monthly_pit_graphs(
 
         snap = build_pit_competitor_graph(
             item1_rows=item1_rows,
-            sic_by_cik=sic_by_cik,
+            sic_by_cik=sic_at_cutoff,
             as_of_date=cutoff,
             top_k=cfg.graph.top_k_peers,
             use_scipy_if_available=use_scipy_if_available,
@@ -152,8 +239,12 @@ def precompute_monthly_pit_graphs(
             ngram_max=ngram_max,
             peer_sic_scope=peer_scope,
             anonymize_names=anon_names,
+            excluded_ciks=excluded_at_cutoff,
+            family_ciks_by_cik=eff_family_ciks,
+            min_raw_cosine=min_cos,
+            min_shared_terms=min_shared,
         )
-        snap_by_fingerprint[fp] = snap
+        snap_by_fingerprint[cache_key] = snap
         graph_by_cutoff_iso[c_iso] = snap
 
     return graph_by_cutoff_iso
@@ -588,10 +679,18 @@ def assemble_point_in_time_panel_tables(
 
     ordered_universe.sort(key=lambda r: (str(r["period_end"]), str(r["cik"])))
 
+    excluded_dup_ciks = {str(d["cik"]) for d in flagged_dups}
     graphs = (
         graph_cache
         if graph_cache is not None
-        else precompute_monthly_pit_graphs(ordered_universe, item1_rows, cfg)
+        else precompute_monthly_pit_graphs(
+            ordered_universe,
+            item1_rows,
+            cfg,
+            excluded_duplicate_ciks=excluded_dup_ciks,
+            dereg_date_by_cik=dereg_date_by_cik,
+            family_ciks_by_cik=family_ciks_by_cik,
+        )
     )
 
     strict_max_d = cfg.clock.strict_period_end_alignment_max_days
@@ -699,7 +798,14 @@ def assemble_point_in_time_panel_tables(
         assert g_cutoff <= pe_i, f"PIT violation: graph cutoff {g_cutoff} > period_end {pe_i}"
         g_cutoff_iso = g_cutoff.isoformat()
         if g_cutoff_iso not in graphs:
-            graphs[g_cutoff_iso] = precompute_monthly_pit_graphs([u], item1_rows, cfg)[g_cutoff_iso]
+            graphs[g_cutoff_iso] = precompute_monthly_pit_graphs(
+                ordered_universe,
+                item1_rows,
+                cfg,
+                excluded_duplicate_ciks=excluded_dup_ciks,
+                dereg_date_by_cik=dereg_date_by_cik,
+                family_ciks_by_cik=family_ciks_by_cik,
+            )[g_cutoff_iso]
         tnic_snap = graphs[g_cutoff_iso]
         t_stats: TargetGraphStats = tnic_snap.stats_by_target.get(
             cik_i, TargetGraphStats(total_rivals=0, tnic_hhi=1.0, top_k_excess_sim_sum=0.0)
