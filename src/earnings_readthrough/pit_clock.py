@@ -184,6 +184,21 @@ def parse_edgar_acceptance_et(acceptance_str: str | None, fallback_filing_date: 
     raise ValueError("Cannot construct acceptance timestamp: both acceptance_str and fallback_filing_date are None.")
 
 
+def parse_iso_et(iso_str: str) -> datetime:
+    """Parse an ISO-8601 timestamp or YYYY-MM-DD date string into `America/New_York` (`NY_TZ`)."""
+    s = str(iso_str or "").strip()
+    if not s:
+        raise ValueError("Empty ISO timestamp string.")
+    if len(s) == 10 and s[4] == "-" and s[7] == "-":
+        return datetime.combine(date.fromisoformat(s), time(0, 0, 0), tzinfo=NY_TZ)
+    if s.endswith("Z"):
+        return datetime.fromisoformat(s[:-1] + "+00:00").astimezone(NY_TZ)
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=NY_TZ)
+    return dt.astimezone(NY_TZ)
+
+
 def start_of_day_et(d: date) -> datetime:
     """Strict lower-bound instant (00:00:00 ET) for a date-only public reveal signal."""
     return datetime.combine(d, time(0, 0, 0), tzinfo=NY_TZ)

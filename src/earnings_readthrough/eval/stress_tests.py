@@ -549,7 +549,13 @@ def run_f1_explanation_shuffle_placebo(
         "actual_m5_vs_m3_gain_pp": round(actual_gain, 4),
         "shuffled_null_mean_gain_pp": round(statistics.mean(sorted_null), 4) if sorted_null else 0.0,
         "shuffled_null_std_pp": round(statistics.stdev(sorted_null), 4) if len(sorted_null) >= 2 else 0.0,
-        "shuffled_null_95th_pct_pp": round(sorted_null[int(0.95 * len(sorted_null))], 4)
+        "shuffled_null_95th_pct_pp": round(
+            sorted_null[0] if len(sorted_null) == 1 else (
+                sorted_null[int(math.floor(0.95 * (len(sorted_null) - 1)))] * (1.0 - (0.95 * (len(sorted_null) - 1) - math.floor(0.95 * (len(sorted_null) - 1))))
+                + sorted_null[min(len(sorted_null) - 1, int(math.floor(0.95 * (len(sorted_null) - 1))) + 1)] * (0.95 * (len(sorted_null) - 1) - math.floor(0.95 * (len(sorted_null) - 1)))
+            ),
+            4,
+        )
         if sorted_null
         else 0.0,
         "fisher_randomization_p_value": round(fisher_p, 4),
@@ -820,10 +826,138 @@ def extract_f5_wins_and_failures_casebook(
     scored_rows: list[dict[str, Any]],
     eval_splits: tuple[str, ...],
     top_k: int = 20,
-) -> dict[str, list[dict[str, Any]]]:
-    """Extract the top K dated wins AND top K dated failure cases of M5 relative to M3."""
+) -> dict[str, Any]:
+    """Extract the top K dated wins AND top K dated failure cases (`Model G vs Model A` in V2, `M5 vs M3` in V1)."""
     sl = filter_evaluation_slice(scored_rows, eval_splits, require_announced_peer=True)
+    if not sl:
+        return {
+            "comparison_mode": "empty",
+            "top_wins_g_over_a": [],
+            "top_failures_g_worse_than_a": [],
+            "top_wins_m5_over_m3": [],
+            "top_failures_m5_worse_than_m3": [],
+        }
+
+    is_v2 = ("pred_g_pp" in sl[0]) and ("pred_a_pp" in sl[0])
     cases: list[dict[str, Any]] = []
+
+    if is_v2:
+        for r in sl:
+            y = float(r["y_target_pp"])
+            b_t = float(r.get("b_target_pp", r.get("pred_p_pp", r.get("y_lag1_pp", 0.0))))
+            p_p = float(r.get("pred_p_pp", b_t))
+            p_o = float(r.get("pred_o_pp", r.get("pred_m1_pp", p_p)))
+            p_n = float(r.get("pred_n_pp", r.get("pred_m3_pp", p_o)))
+            p_ngbt = float(r.get("pred_n_gbt_pp", p_n))
+            p_a = float(r["pred_a_pp"])
+            p_gcap = float(r.get("pred_g_capacity_pp", p_a))
+            p_gdict = float(r.get("pred_g_dict_pp", r.get("pred_m5_dict_pp", p_a)))
+            p_g = float(r["pred_g_pp"])
+
+            gain_g_vs_a = abs(y - p_a) - abs(y - p_g)
+            gain_g_vs_n = abs(y - p_n) - abs(y - p_g)
+            if abs(p_g - p_a) < 1e-4 and abs(p_g - p_n) < 1e-4:
+                continue
+
+            sic_v = int(r.get("sic", 0) or 0)
+            sic2_v = _resolve_v2_sic2(r)
+            peers = r.get("announced_peers") or []
+            p0 = peers[0] if peers else {}
+
+            cases.append(
+                {
+                    "calendar_quarter": str(r["calendar_quarter"]),
+                    "sector": str(r.get("sector") or f"sic_{sic2_v}"),
+                    "sic": sic_v,
+                    "sic2": sic2_v,
+                    "target_ticker": str(r.get("ticker", r["cik"])),
+                    "target_cik": str(r["cik"]),
+                    "forecast_tau_et": str(r["forecast_tau_et"]),
+                    "target_reveal_et": str(r["target_earliest_reveal_et"]),
+                    "actual_yoy_pp": round(y, 3),
+                    "b_target_pp": round(b_t, 3),
+                    "pred_p_pp": round(p_p, 3),
+                    "pred_o_pp": round(p_o, 3),
+                    "pred_n_pp": round(p_n, 3),
+                    "pred_n_gbt_pp": round(p_ngbt, 3),
+                    "pred_a_pp": round(p_a, 3),
+                    "pred_g_capacity_pp": round(p_gcap, 3),
+                    "pred_g_dict_pp": round(p_gdict, 3),
+                    "pred_g_pp": round(p_g, 3),
+                    "g_error_reduction_vs_a_pp": round(gain_g_vs_a, 3),
+                    "g_error_reduction_vs_n_pp": round(gain_g_vs_n, 3),
+                    "primary_source_ticker": str(
+                        r.get("primary_source_ticker") or p0.get("peer_ticker") or r.get("primary_source_cik", "")
+                    ),
+                    "primary_source_cik": str(r.get("primary_source_cik") or p0.get("peer_cik") or ""),
+                    "primary_source_8k_accession": str(
+                        r.get("primary_source_8k_accession") or p0.get("peer_8k_accession") or ""
+                    ),
+                    "primary_source_available_et": str(
+                        r.get("primary_source_available_et") or p0.get("peer_available_et") or ""
+                    ),
+                    "primary_source_cosine": round(float(r.get("primary_source_cosine", p0.get("w_tnic", 0.0))), 4),
+                    "primary_source_yoy_pp": round(
+                        float(r.get("primary_source_yoy_pp", p0.get("peer_as_announced_yoy_pp", 0.0))), 3
+                    ),
+                    "primary_source_b_pp": round(
+                        float(r.get("primary_source_b_pp", p0.get("peer_m1_expectation_pp", 0.0))), 3
+                    ),
+                    "primary_source_surprise_pp": round(float(r.get("primary_source_surprise_pp", 0.0)), 3),
+                    "primary_source_basis_differs": int(r.get("primary_source_basis_differs", 0)),
+                    "is_recast_denominator": int(
+                        bool(int(r.get("is_recast_denominator", 0)) or int(r.get("primary_source_is_recast", 0)))
+                    ),
+                    "source_D_score": round(float(r.get("source_D_score", 0.0)), 4),
+                    "source_C_score": round(float(r.get("source_C_score", 0.0)), 4),
+                    "source_F_score": round(float(r.get("source_F_score", 0.0)), 4),
+                    "source_has_offsetting_driver": int(r.get("source_has_offsetting_driver", 0)),
+                    "source_has_mixed_segment_scope": int(r.get("source_has_mixed_segment_scope", 0)),
+                    "source_lm_net_tone": round(float(r.get("source_lm_net_tone", 0.0)), 4),
+                    "source_D_span_text": str(r.get("source_D_span_text", "")),
+                    "source_C_span_text": str(r.get("source_C_span_text", "")),
+                    "source_F_span_text": str(r.get("source_F_span_text", "")),
+                    "source_offsetting_span_text": str(r.get("source_offsetting_span_text", "")),
+                    # Backward-compatible V1 aliases
+                    "pred_m1_pp": round(p_o, 3),
+                    "pred_m3_pp": round(p_n, 3),
+                    "pred_m5_dict_pp": round(p_gdict, 3),
+                    "pred_m5_pp": round(p_g, 3),
+                    "m5_error_reduction_vs_m3_pp": round(gain_g_vs_n, 3),
+                    "peers_summary": [
+                        {
+                            "peer_ticker": p["peer_ticker"],
+                            "alignment_cohort": p.get("alignment_cohort", "strict_aligned"),
+                            "w_tnic": p["w_tnic"],
+                            "peer_yoy_pp": p["peer_as_announced_yoy_pp"],
+                            "peer_srs": p.get("peer_srs"),
+                            "deacs_scores": p.get("deacs_scores"),
+                        }
+                        for p in peers
+                        if float(p.get("w_tnic", 0.0)) > 0
+                    ],
+                }
+            )
+        cases.sort(key=lambda c: c["g_error_reduction_vs_a_pp"], reverse=True)
+        wins_ga = [c for c in cases if c["g_error_reduction_vs_a_pp"] > 0.0][:top_k]
+        fails_ga = [c for c in reversed(cases) if c["g_error_reduction_vs_a_pp"] < 0.0][:top_k]
+        return {
+            "comparison_mode": "v2_g_vs_a",
+            "top_wins_g_over_a": wins_ga,
+            "top_failures_g_worse_than_a": fails_ga,
+            "top_wins_m5_over_m3": wins_ga if wins_ga else cases[:top_k],
+            "top_failures_m5_worse_than_m3": fails_ga if fails_ga else list(reversed(cases[-top_k:])),
+        }
+
+    if "pred_m5_pp" not in sl[0] or "pred_m3_pp" not in sl[0]:
+        return {
+            "comparison_mode": "numerical_only",
+            "top_wins_g_over_a": [],
+            "top_failures_g_worse_than_a": [],
+            "top_wins_m5_over_m3": [],
+            "top_failures_m5_worse_than_m3": [],
+        }
+
     for r in sl:
         y = float(r["y_target_pp"])
         p1 = float(r["pred_m1_pp"])
@@ -835,7 +969,7 @@ def extract_f5_wins_and_failures_casebook(
         cases.append(
             {
                 "calendar_quarter": r["calendar_quarter"],
-                "sector": r["sector"],
+                "sector": r.get("sector", ""),
                 "target_ticker": r["ticker"],
                 "target_cik": r["cik"],
                 "forecast_tau_et": r["forecast_tau_et"],
@@ -862,6 +996,7 @@ def extract_f5_wins_and_failures_casebook(
         )
     cases.sort(key=lambda c: c["m5_error_reduction_vs_m3_pp"], reverse=True)
     return {
+        "comparison_mode": "v1_m5_vs_m3",
         "top_wins_m5_over_m3": cases[:top_k],
         "top_failures_m5_worse_than_m3": list(reversed(cases[-top_k:])),
     }
@@ -1109,6 +1244,17 @@ def run_v2_challenge1_source_explanation_shuffle(
     ]
     eval_row_indices = [idx for idx, flag in enumerate(in_eval_flags) if flag]
     n_movable_eval_targets = sum(1 for idx in eval_row_indices if row_uid[idx] in movable_uid_set)
+    n_eval_quarters = max(int(actual_rep.get("n_quarters", 1)), 1)
+
+    # Cell-size & permutation-space capacity diagnostics (Proposal Page 8: "Small cells limit inference")
+    eval_uid_set = {row_uid[idx] for idx in eval_row_indices}
+    n_cells_total = len(cell_to_uids)
+    n_singleton_cells = sum(1 for uids in cell_to_uids.values() if len(uids) == 1)
+    n_cells_ge3 = sum(1 for uids in cell_to_uids.values() if len(uids) >= 3)
+    eval_active_cells = [uids for uids in cell_to_uids.values() if any(u in eval_uid_set for u in uids)]
+    eval_movable_cells = [uids for uids in eval_active_cells if len(uids) >= 2]
+    eval_log10_perms = sum(math.lgamma(len(uids) + 1) / math.log(10.0) for uids in eval_movable_cells)
+    eff_distinct_perms_capped = int(round(10.0**eval_log10_perms)) if eval_log10_perms < 9.0 else 1_000_000_000
 
     # 2. Precompute per-quarter walk-forward fold matrices (`x_a_base` and capped `src_s`) ONCE!
     # In `A_FEATURE_NAMES`: indices 25..29 are (D_score, C_score, F_score, has_ev, has_off),
@@ -1299,7 +1445,7 @@ def run_v2_challenge1_source_explanation_shuffle(
                 err_g = _np.abs(nfd["r_cur"] - rev_g)
                 q_diffs.append(float((err_a - err_g).mean()))
 
-            null_gains.append(sum(q_diffs) / len(q_diffs) if q_diffs else 0.0)
+            null_gains.append(sum(q_diffs) / n_eval_quarters if q_diffs else 0.0)
         backend = "numpy_vectorized_joint_A_and_G"
     else:
         # Zero-dependency pure-Python joint refitting of BOTH Model A and Model G
@@ -1364,14 +1510,16 @@ def run_v2_challenge1_source_explanation_shuffle(
                 ) / len(fd["r_cur"])
                 q_diffs.append(qd)
 
-            null_gains.append(sum(q_diffs) / len(q_diffs) if q_diffs else 0.0)
+            null_gains.append(sum(q_diffs) / n_eval_quarters if q_diffs else 0.0)
         backend = "python_joint_A_and_G"
+
+    from earnings_readthrough.eval.metrics import _linear_quantile
 
     elapsed_s = round(time.monotonic() - t0, 3)
     sorted_null = sorted(null_gains)
     exceed_count = sum(1 for g in sorted_null if g >= actual_gain_g_vs_a)
     fisher_p = (1.0 + exceed_count) / (1.0 + max(len(sorted_null), 1))
-    p95 = sorted_null[min(int(0.95 * len(sorted_null)), len(sorted_null) - 1)] if sorted_null else 0.0
+    p95 = _linear_quantile(sorted_null, 0.95) if sorted_null else 0.0
 
     return {
         "challenge": "01_within_sic2_quarter_joint_A_and_G_source_shuffle",
@@ -1385,11 +1533,22 @@ def run_v2_challenge1_source_explanation_shuffle(
         "n_eval_targets_total": len(eval_row_indices),
         "n_movable_eval_targets": n_movable_eval_targets,
         "movable_eval_target_fraction": round(n_movable_eval_targets / max(len(eval_row_indices), 1), 4),
+        "cell_size_diagnostics": {
+            "n_cells_total": n_cells_total,
+            "n_singleton_cells": n_singleton_cells,
+            "n_movable_cells_ge2": len(movable_cells),
+            "n_cells_ge3": n_cells_ge3,
+            "eval_active_cells_total": len(eval_active_cells),
+            "eval_movable_cells_ge2": len(eval_movable_cells),
+            "eval_log10_distinct_permutations": round(eval_log10_perms, 4),
+            "effective_distinct_permutations_capped": eff_distinct_perms_capped,
+            "permutation_space_sufficient_for_5pct_test": bool(eval_log10_perms >= math.log10(20.0)),
+        },
         "actual_g_vs_a_gain_pp": round(actual_gain_g_vs_a, 4),
         "shuffled_null_mean_gain_pp": round(statistics.mean(sorted_null), 4) if sorted_null else 0.0,
         "shuffled_null_std_pp": round(statistics.stdev(sorted_null), 4) if len(sorted_null) >= 2 else 0.0,
         "shuffled_null_95th_pct_pp": round(p95, 4),
-        "exceeds_95th_percentile": bool(actual_gain_g_vs_a > p95),
+        "exceeds_95th_percentile": bool(n_movable_sources >= 2 and n_movable_eval_targets >= 1 and actual_gain_g_vs_a > p95),
         "fisher_randomization_p_value": round(fisher_p, 4),
         "null_gains_sample": [round(g, 4) for g in null_gains[:1000]],
     }
@@ -1592,26 +1751,61 @@ def run_v2_challenge3_episode_and_dominance_sensitivities(
         r for r in sl if str(r.get("primary_source_cik") or _resolve_v2_source_key(r)) not in top_per_sic2_sources
     ]
 
-    # 4. Exclude Recast / Discontinued-Operations Denominators
-    no_recasts = [
-        r
-        for r in sl
-        if int(r.get("is_recast_denominator", 0)) == 0
-        and int(r.get("primary_source_is_recast", 0)) == 0
-        and int(r.get("has_discontinued_ops_tag", 0)) == 0
-    ]
+    # 4. Exclude Recast / Discontinued-Operations Denominators (eval slice AND full recast-free refit)
+    def _is_clean_non_recast(row: dict[str, Any]) -> bool:
+        return (
+            int(row.get("is_recast_denominator", 0)) == 0
+            and int(row.get("primary_source_is_recast", 0)) == 0
+            and int(row.get("has_discontinued_ops_tag", 0)) == 0
+            and int(row.get("primary_source_has_discontinued_ops_tag", 0)) == 0
+        )
 
-    # 5. +2 Additional EDGAR Business Days Lead-Time Sensitivity (refitted on surviving panel)
+    no_recasts = [r for r in sl if _is_clean_non_recast(r)]
+    recast_free_pool = [dict(r) for r in scored_rows if _is_clean_non_recast(r)]
+    if recast_free_pool:
+        rescored_no_recasts, _ = run_quarterly_revision_ladder(
+            recast_free_pool,
+            common_l2_penalty=common_l2_penalty,
+            huber_delta_pp=huber_delta_pp,
+            winsorize_quantiles=winsorize_quantiles,
+            active_interactions=active_interactions,
+            include_n_gbt=False,
+            min_warmup_quarters=min_warmup_quarters,
+            min_train_rows=min_train_rows,
+        )
+        sl_no_recasts_refitted = filter_evaluation_slice(
+            rescored_no_recasts, eval_splits, require_announced_peer=True
+        )
+    else:
+        sl_no_recasts_refitted = []
+
+    # 5. +2 Additional EDGAR Business Days Lead-Time Sensitivity (fixed-tau slice AND DST-exact refitted panel)
+    from earnings_readthrough.pit_clock import end_of_day_et, parse_iso_et
+
     plus_2bd_pool: list[dict[str, Any]] = []
+    sl_2bd_fixed_tau: list[dict[str, Any]] = []
     for r in scored_rows:
         try:
-            tau_d = _date.fromisoformat(str(r["forecast_tau_et"])[:10])
-            rev_d = _date.fromisoformat(str(r["target_earliest_reveal_et"])[:10])
+            tau_d = parse_iso_et(str(r["forecast_tau_et"])).date()
+            rev_dt = parse_iso_et(str(r["target_earliest_reveal_et"]))
             tau_plus_2bd = next_edgar_business_day(tau_d, 2)
-            if rev_d > tau_plus_2bd:
+            tau_plus_2bd_et = end_of_day_et(tau_plus_2bd)
+            if rev_dt > tau_plus_2bd_et:
                 rc = dict(r)
-                rc["forecast_tau_et"] = f"{tau_plus_2bd.isoformat()}T23:59:59-05:00"
+                rc["forecast_tau_et"] = tau_plus_2bd_et.isoformat()
+                pe_raw = str(r.get("period_end") or "")[:10]
+                if len(pe_raw) == 10:
+                    rc["days_since_quarter_close"] = float((tau_plus_2bd - _date.fromisoformat(pe_raw)).days)
                 plus_2bd_pool.append(rc)
+        except Exception:
+            continue
+
+    for r in sl:
+        try:
+            tau_d = parse_iso_et(str(r["forecast_tau_et"])).date()
+            rev_dt = parse_iso_et(str(r["target_earliest_reveal_et"]))
+            if rev_dt > end_of_day_et(next_edgar_business_day(tau_d, 2)):
+                sl_2bd_fixed_tau.append(r)
         except Exception:
             continue
 
@@ -1655,6 +1849,8 @@ def run_v2_challenge3_episode_and_dominance_sensitivities(
             "drop_top1_source_per_sic2": _score_sub(no_top1_per_sic2),
         },
         "exclude_recast_denominators": _score_sub(no_recasts),
+        "exclude_recast_denominators_refitted": _score_sub(sl_no_recasts_refitted),
+        "plus_2_business_days_lead_time_fixed_tau_slice": _score_sub(sl_2bd_fixed_tau),
         "plus_2_business_days_lead_time_refitted": _score_sub(sl_2bd),
         "growth_vs_surprise_sign_split": {
             "sign_concordant_growth_and_surprise": _score_sub(sign_concordant),
@@ -1721,9 +1917,34 @@ def run_v2_predetermined_challenges(
         min_train_rows=min_train_rows,
     )
     headline = evaluate_v2_headline_decision_criteria(ladder_vs_a, c1)
+    from earnings_readthrough.eval.qc_gates import classify_v2_empirical_outcome_taxonomy
+
+    m_rep = ladder_vs_a.get("models", {})
+    g_m = m_rep.get("g", {})
+    a_m = m_rep.get("a", {})
+    n_m = m_rep.get("n", {})
+    o_m = m_rep.get("o", {})
+    ci2_g = g_m.get("circular_2q_boot_95ci_pp", [0.0, 0.0])
+    outcome_tax = classify_v2_empirical_outcome_taxonomy(
+        g_vs_a_gain_pp=float(g_m.get("paired_mae_gain_vs_a_quarter_mean_pp", 0.0)),
+        g_vs_a_ci_low_pp=float(ci2_g[0]) if ci2_g else 0.0,
+        g_mae_pp=float(g_m.get("quarter_equal_mae_pp", float("inf"))),
+        a_mae_pp=float(a_m.get("quarter_equal_mae_pp", float("inf"))),
+        n_mae_pp=float(n_m.get("quarter_equal_mae_pp", float("inf"))),
+        o_mae_pp=float(o_m.get("quarter_equal_mae_pp", float("inf"))),
+        exceeds_shuffle_95pct=bool(headline.get("criterion_5_exceeds_challenge1_shuffle_95pct", False)),
+        h2_report=h2,
+    )
+    if list(active_interactions) == ["D"]:
+        caveats = list(outcome_tax.get("mandatory_reporting_caveats") or [])
+        if "competition_channel_dropped_pre_test_shared_demand_transfer_only" not in caveats:
+            caveats.append("competition_channel_dropped_pre_test_shared_demand_transfer_only")
+        outcome_tax["mandatory_reporting_caveats"] = caveats
+
     return {
         "ladder_vs_additive_benchmark": ladder_vs_a,
         "headline_decision_criteria": headline,
+        "empirical_outcome_taxonomy": outcome_tax,
         "challenge_01_source_explanation_shuffle": c1,
         "challenge_02_nonlinear_and_capacity": c2,
         "challenge_03_episode_and_dominance": c3,

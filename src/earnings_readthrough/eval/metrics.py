@@ -31,6 +31,85 @@ def _normal_two_sided_p(z_val: float) -> float:
     return min(1.0, max(0.0, math.erfc(abs(z_val) / math.sqrt(2.0))))
 
 
+def _betacf(a: float, b: float, x: float) -> float:
+    """Modified Lentz continued fraction for regularized incomplete beta `I_x(a, b)`."""
+    max_it = 200
+    eps = 3.0e-14
+    fpmin = 1.0e-30
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_it + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        del_v = d * c
+        h *= del_v
+        if abs(del_v - 1.0) < eps:
+            break
+    return h
+
+
+def _betainc(a: float, b: float, x: float) -> float:
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    lbeta = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+    bt = math.exp(lbeta + a * math.log(x) + b * math.log(1.0 - x))
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def student_t_two_sided_p(t_val: float, df: float) -> float:
+    """Exact two-sided Student-t p-value with `df` (>0, real-valued) degrees of freedom (zero dependencies)."""
+    if df <= 0.0 or math.isnan(t_val) or math.isnan(df):
+        return 1.0
+    if abs(t_val) < 1e-15:
+        return 1.0
+    if df >= 1.0e6:
+        return _normal_two_sided_p(t_val)
+    x = df / (df + t_val * t_val)
+    return min(1.0, max(0.0, _betainc(0.5 * df, 0.5, x)))
+
+
+def _linear_quantile(sorted_vals: list[float], q: float) -> float:
+    """Symmetric Type-7 continuous linear quantile on pre-sorted values."""
+    n = len(sorted_vals)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return float(sorted_vals[0])
+    q_clamped = min(1.0, max(0.0, float(q)))
+    pos = q_clamped * (n - 1)
+    lo = int(math.floor(pos))
+    hi = min(n - 1, lo + 1)
+    frac = pos - lo
+    return float(sorted_vals[lo]) * (1.0 - frac) + float(sorted_vals[hi]) * frac
+
+
 def _rank_vector(vals: list[float]) -> list[float]:
     n = len(vals)
     indexed = sorted(enumerate(vals), key=lambda x: x[1])
@@ -63,56 +142,135 @@ def spearman_corr(xs: list[float], ys: list[float]) -> float | None:
     return num / math.sqrt(den_x * den_y)
 
 
-def newey_west_mean_se(series: list[float], max_lag: int = 2) -> tuple[float, float, float]:
-    """Mean, Newey-West HAC standard error, and t-statistic for a quarterly time series."""
+def bartlett_fixed_b_har_test(
+    series: list[float],
+    max_lag: int = 2,
+) -> tuple[float, float, float, float, float]:
+    """Demeaning-unbiased Fixed-b Bartlett HAR test on a quarterly series (Kiefer-Vogelsang 2005; Sun 2014).
+
+    Corrects the exact finite-sample sample-mean centering bias of the Bartlett kernel
+    `E[Omega_hat] / sigma^2 = (1 - 1/Q) - (2/Q^2) sum_{h=1}^{L} (1 - h/M)(Q - h)` (`M = L + 1`)
+    and evaluates two-sided p-values under Sun (2014) Fixed-b Student-t degrees of freedom
+    `nu_fb = min(Q - 1, max(1.0, 1.5 * Q / M))` (`L = 0 -> nu = Q - 1`).
+
+    Returns `(mean_val, har_se, har_t_stat, two_sided_p_value, fixed_b_df)`.
+    """
     q = len(series)
     if q == 0:
-        return 0.0, 0.0, 0.0
+        return 0.0, 0.0, 0.0, 1.0, 0.0
     mean_v = sum(series) / q
     if q < 2:
-        return mean_v, 0.0, 0.0
+        return mean_v, 0.0, 0.0, 1.0, 0.0
     centered = [v - mean_v for v in series]
-    gamma_0 = sum(c * c for c in centered) / q
-    hac_var = gamma_0
-    eff_lag = min(max_lag, q - 1)
+    eff_lag = min(max(0, int(max_lag)), max(0, (q - 1) // 2))
+    m_bw = float(eff_lag + 1)
+    hac_raw = sum(c * c for c in centered) / q
     for lag in range(1, eff_lag + 1):
-        weight = 1.0 - lag / (eff_lag + 1.0)
+        weight = 1.0 - lag / m_bw
         gamma_l = sum(centered[t] * centered[t - lag] for t in range(lag, q)) / q
-        hac_var += 2.0 * weight * gamma_l
-    hac_var = max(hac_var, 1e-12) * (q / max(q - 1, 1))
-    se = math.sqrt(hac_var / q)
+        hac_raw += 2.0 * weight * gamma_l
+
+    demean_factor = (1.0 - 1.0 / q) - (2.0 / (q * q)) * sum(
+        (1.0 - h / m_bw) * (q - h) for h in range(1, eff_lag + 1)
+    )
+    lrv = max(hac_raw, 1e-12) / max(demean_factor, 0.1)
+    se = math.sqrt(lrv / q)
     t_stat = mean_v / se if se > 1e-12 else 0.0
+    df_fb = float(q - 1) if eff_lag == 0 else min(float(q - 1), max(1.0, 1.5 * q / m_bw))
+    p_val = student_t_two_sided_p(t_stat, df_fb)
+    return mean_v, se, t_stat, p_val, df_fb
+
+
+def ewc_har_mean_test(
+    series: list[float],
+    n_basis: int | None = None,
+) -> tuple[float, float, float, float, int]:
+    """Lazarus, Lewis, Stock & Watson (2018, JBES) Equal-Weighted Cosine (EWC) Fixed-b HAR t-test.
+
+    Projects `{d_q}_{q=1}^Q` onto `B` Type-II Discrete Cosine Transform orthonormal basis vectors
+    `psi_j(t) = sqrt(2/Q) cos(pi * j * (t + 0.5) / Q)` (`j = 1..B`), each algebraically orthogonal to
+    the constant vector (`sum_t psi_j(t) == 0`), eliminating sample-mean centering bias and yielding
+    an exact finite-sample `Student-t_B` null distribution under Gaussian white noise (`B = round(0.4 Q^{2/3})`).
+
+    Returns `(mean_val, ewc_se, ewc_t_stat, two_sided_p_value, n_basis_used)`.
+    """
+    q = len(series)
+    if q == 0:
+        return 0.0, 0.0, 0.0, 1.0, 0
+    mean_v = sum(series) / q
+    if q < 2:
+        return mean_v, 0.0, 0.0, 1.0, 0
+
+    default_b = max(2, round(0.4 * (q ** (2.0 / 3.0))))
+    b = int(n_basis) if n_basis is not None else default_b
+    b = max(1, min(q - 1, b))
+
+    proj_sq_sum = 0.0
+    scale = math.sqrt(2.0 / q)
+    for j in range(1, b + 1):
+        s_j = sum(scale * math.cos(math.pi * j * (t + 0.5) / q) * series[t] for t in range(q))
+        proj_sq_sum += s_j * s_j
+
+    lrv = max(proj_sq_sum / b, 1e-12)
+    se = math.sqrt(lrv / q)
+    t_stat = mean_v / se if se > 1e-12 else 0.0
+    p_val = student_t_two_sided_p(t_stat, float(b))
+    return mean_v, se, t_stat, p_val, b
+
+
+def newey_west_mean_se(series: list[float], max_lag: int = 2) -> tuple[float, float, float]:
+    """Mean, demeaning-unbiased Bartlett HAC standard error, and t-statistic for a quarterly time series."""
+    mean_v, se, t_stat, _, _ = bartlett_fixed_b_har_test(series, max_lag=max_lag)
     return mean_v, se, t_stat
+
+
+def _normalize_obs_weights(n: int, weights: list[float] | None) -> list[float]:
+    if weights is None:
+        return [1.0 / n] * n if n > 0 else []
+    if len(weights) != n:
+        raise ValueError(f"Expected {n} observation weights, got {len(weights)}.")
+    tot = sum(max(0.0, float(w)) for w in weights)
+    if tot <= 0.0:
+        return [1.0 / n] * n if n > 0 else []
+    return [max(0.0, float(w)) / tot for w in weights]
 
 
 def two_way_clustered_mean_se(
     diffs: list[float],
     firm_ids: list[str],
     quarter_ids: list[str],
+    *,
+    weights: list[float] | None = None,
 ) -> tuple[float, float, float]:
-    """Two-way clustered SE of the sample mean (Cameron, Gelbach & Miller 2011: V_firm + V_q - V_white)."""
+    """Two-way clustered SE of a (possibly equal-quarter-weighted) mean (Cameron, Gelbach & Miller 2011)."""
     n = len(diffs)
     if n < 2:
         return (diffs[0] if diffs else 0.0), 0.0, 0.0
-    mean_d = sum(diffs) / n
-    u = [d - mean_d for d in diffs]
+    w_norm = _normalize_obs_weights(n, weights)
+    mean_d = sum(wk * dk for wk, dk in zip(w_norm, diffs))
+    # Weighted score contributions r_k = w_k * (d_k - mean_d), summing identically to 0
+    r_scores = [wk * (dk - mean_d) for wk, dk in zip(w_norm, diffs)]
 
     by_firm: dict[str, float] = {}
     by_q: dict[str, float] = {}
-    v_white = 0.0
-    for ui, fid, qid in zip(u, firm_ids, quarter_ids):
-        by_firm[fid] = by_firm.get(fid, 0.0) + ui
-        by_q[qid] = by_q.get(qid, 0.0) + ui
-        v_white += ui * ui
+    by_fq: dict[str, float] = {}
+    for rk, fid, qid in zip(r_scores, firm_ids, quarter_ids):
+        by_firm[fid] = by_firm.get(fid, 0.0) + rk
+        by_q[qid] = by_q.get(qid, 0.0) + rk
+        fq_k = f"{fid}|{qid}"
+        by_fq[fq_k] = by_fq.get(fq_k, 0.0) + rk
 
     g_f = len(by_firm)
     g_q = len(by_q)
+    g_fq = len(by_fq)
     adj_f = (g_f / max(g_f - 1, 1)) if g_f > 1 else 1.0
     adj_q = (g_q / max(g_q - 1, 1)) if g_q > 1 else 1.0
+    adj_fq = (g_fq / max(g_fq - 1, 1)) if g_fq > 1 else 1.0
     v_firm = adj_f * sum(s * s for s in by_firm.values())
     v_quarter = adj_q * sum(s * s for s in by_q.values())
-    var_sum = max(v_firm + v_quarter - v_white, v_quarter, 1e-12)
-    se = math.sqrt(var_sum) / n
+    v_fq = adj_fq * sum(s * s for s in by_fq.values())
+    var_2way = max(v_firm + v_quarter - v_fq, v_quarter, 1e-12)
+    se = math.sqrt(var_2way)
     t_stat = mean_d / se if se > 1e-12 else 0.0
     return mean_d, se, t_stat
 
@@ -122,22 +280,25 @@ def three_way_clustered_mean_se(
     target_ids: list[str],
     source_ids: list[str],
     quarter_ids: list[str],
+    *,
+    weights: list[float] | None = None,
 ) -> tuple[float, float, float]:
     """Three-way Cameron-Gelbach-Miller (2011) clustered SE by (Target CIK, Primary Source CIK, Quarter).
 
-    Explicitly accounts for shared bellwether announcements where one early reporter's disclosure
-    triggers forecasts for multiple target competitors in the same quarter and across quarters.
+    Supports both observation-pooled (`weights=None`) and equal-quarter-weighted (`w_{i,q} = 1 / (Q N_q)`)
+    inference so multi-way clustering tests Proposal Page 8's exact equal-quarter estimand `Delta`.
     """
     n = len(diffs)
     if n < 2:
         return (diffs[0] if diffs else 0.0), 0.0, 0.0
-    mean_d = sum(diffs) / n
-    u = [d - mean_d for d in diffs]
+    w_norm = _normalize_obs_weights(n, weights)
+    mean_d = sum(wk * dk for wk, dk in zip(w_norm, diffs))
+    r_scores = [wk * (dk - mean_d) for wk, dk in zip(w_norm, diffs)]
 
     def _cluster_sum_sq(keys: list[str]) -> float:
         buckets: dict[str, float] = {}
-        for ui, k in zip(u, keys):
-            buckets[k] = buckets.get(k, 0.0) + ui
+        for rk, k in zip(r_scores, keys):
+            buckets[k] = buckets.get(k, 0.0) + rk
         g = len(buckets)
         adj = (g / max(g - 1, 1)) if g > 1 else 1.0
         return adj * sum(s * s for s in buckets.values())
@@ -152,9 +313,77 @@ def three_way_clustered_mean_se(
 
     var_3way = v_t + v_s + v_q - v_tq - v_sq - v_ts + v_tsq
     var_safe = max(var_3way, v_q, v_s, 1e-12)
-    se = math.sqrt(var_safe) / n
+    se = math.sqrt(var_safe)
     t_stat = mean_d / se if se > 1e-12 else 0.0
     return mean_d, se, t_stat
+
+
+def decompose_qtz_common_vs_idiosyncratic_variance(
+    diffs: list[float],
+    firm_ids: list[str],
+    quarter_ids: list[str],
+    *,
+    n_projections: int = 12,
+) -> dict[str, float]:
+    """Two-way alternating-projection diagnostic decomposition (`d_{i,q} = Delta + alpha_i + lambda_q + e_{i,q}`).
+
+    Separates time-invariant firm heterogeneity (`alpha_i`), common quarterly time shocks (`lambda_q`),
+    and two-way orthogonalized idiosyncratic residuals (`e_{i,q}`) without polluting or double-counting
+    the Conditional Panel EPA variance of `bar{d} = (1/Q) sum_q d_q`.
+    """
+    n = len(diffs)
+    if n == 0:
+        return {
+            "common_quarter_shock_var_pp2": 0.0,
+            "firm_heterogeneity_var_pp2": 0.0,
+            "two_way_idiosyncratic_var_pp2": 0.0,
+            "two_way_idiosyncratic_lag1_autocov_pp2": 0.0,
+        }
+    grand = sum(diffs) / n
+    res = [d - grand for d in diffs]
+    q_idx_map: dict[str, list[int]] = {}
+    f_idx_map: dict[str, list[int]] = {}
+    for idx, (fid, qid) in enumerate(zip(firm_ids, quarter_ids)):
+        q_idx_map.setdefault(qid, []).append(idx)
+        f_idx_map.setdefault(fid, []).append(idx)
+
+    q_eff = {qid: 0.0 for qid in q_idx_map}
+    f_eff = {fid: 0.0 for fid in f_idx_map}
+    for _ in range(max(2, n_projections)):
+        for qid, idxs in q_idx_map.items():
+            mq = sum(res[i] for i in idxs) / len(idxs)
+            q_eff[qid] += mq
+            for i in idxs:
+                res[i] -= mq
+        for fid, idxs in f_idx_map.items():
+            mf = sum(res[i] for i in idxs) / len(idxs)
+            f_eff[fid] += mf
+            for i in idxs:
+                res[i] -= mf
+
+    q_var = sum(v * v for v in q_eff.values()) / max(len(q_eff) - 1, 1) if len(q_eff) > 1 else 0.0
+    f_var = sum(v * v for v in f_eff.values()) / max(len(f_eff) - 1, 1) if len(f_eff) > 1 else 0.0
+    idio_var = sum(r * r for r in res) / max(n - 1, 1) if n > 1 else 0.0
+
+    ordered_qs = sorted(q_idx_map.keys())
+    q_rank = {qid: pos for pos, qid in enumerate(ordered_qs)}
+    by_firm_time: dict[str, list[tuple[int, float]]] = {}
+    for idx, (fid, qid) in enumerate(zip(firm_ids, quarter_ids)):
+        by_firm_time.setdefault(fid, []).append((q_rank[qid], res[idx]))
+    lag1_prods: list[float] = []
+    for pairs in by_firm_time.values():
+        sp = sorted(pairs, key=lambda x: x[0])
+        for k in range(1, len(sp)):
+            if sp[k][0] == sp[k - 1][0] + 1:
+                lag1_prods.append(sp[k][1] * sp[k - 1][1])
+    lag1_cov = (sum(lag1_prods) / len(lag1_prods)) if lag1_prods else 0.0
+
+    return {
+        "common_quarter_shock_var_pp2": round(q_var, 5),
+        "firm_heterogeneity_var_pp2": round(f_var, 5),
+        "two_way_idiosyncratic_var_pp2": round(idio_var, 5),
+        "two_way_idiosyncratic_lag1_autocov_pp2": round(lag1_cov, 5),
+    }
 
 
 def qu_timmermann_zhu_panel_epa_test(
@@ -163,53 +392,29 @@ def qu_timmermann_zhu_panel_epa_test(
     quarter_ids: list[str],
     max_lag: int = 2,
 ) -> tuple[float, float, float, float]:
-    """Qu, Timmermann & Zhu (2024) Panel Equal Predictive Accuracy (EPA) test on equal-quarter loss diffs.
+    """Qu, Timmermann & Zhu (2024) Conditional Panel Equal Predictive Accuracy (EPA) test on equal-quarter diffs.
 
-    Decomposes panel forecast differential variance into:
-      1. Common time-shock / arbitrary cross-sectional dependence variance (Bartlett HAC across
-         ordered quarterly cross-sectional means `d_q`), plus
-      2. Cross-quarter idiosyncratic firm serial-correlation covariance across demeaned residuals
-         `e_{i,q} = d_{i,q} - d_q` without double-counting within-quarter shocks.
+    Under common time shocks and arbitrary cross-sectional dependence within quarters (e.g., shared early
+    peer disclosures), the Conditional Panel EPA test for `Delta = (1/Q) sum_{q=1}^Q d_q` is governed by
+    the cross-sectional average series `{d_q}_{q=1}^Q`, which automatically averages out time-invariant
+    firm heterogeneity `mu_i` (`sum_i mu_i = 0`) without double-counting within-firm serial covariance.
+    Evaluates small-`Q` inference via demeaning-unbiased Fixed-b Bartlett HAR and Fixed-b Student-t p-values.
 
     Returns `(quarter_equal_mean, panel_epa_se, panel_epa_t_stat, two_sided_p_value)`.
     """
     if not diffs:
         return 0.0, 0.0, 0.0, 1.0
 
-    by_q: dict[str, list[tuple[str, float]]] = {}
-    for d, fid, qid in zip(diffs, firm_ids, quarter_ids):
-        by_q.setdefault(qid, []).append((fid, d))
+    by_q: dict[str, list[float]] = {}
+    for d, _fid, qid in zip(diffs, firm_ids, quarter_ids):
+        by_q.setdefault(qid, []).append(float(d))
     ordered_qs = sorted(by_q.keys())
-    q_count = len(ordered_qs)
-    if q_count < 2:
-        m = sum(v for _, v in by_q[ordered_qs[0]]) / len(by_q[ordered_qs[0]])
-        return m, 0.0, 0.0, 1.0
+    if len(ordered_qs) < 2:
+        vals0 = by_q[ordered_qs[0]]
+        return sum(vals0) / len(vals0), 0.0, 0.0, 1.0
 
-    q_means: list[float] = []
-    firm_weighted_res_sum: dict[str, float] = {}
-    within_q_diag_sum = 0.0
-
-    for qid in ordered_qs:
-        items = by_q[qid]
-        nq = len(items)
-        dq = sum(val for _, val in items) / nq
-        q_means.append(dq)
-        for fid, val in items:
-            w_res = (val - dq) / nq
-            firm_weighted_res_sum[fid] = firm_weighted_res_sum.get(fid, 0.0) + w_res
-            within_q_diag_sum += w_res * w_res
-
-    d_bar, hac_se, _ = newey_west_mean_se(q_means, max_lag=max_lag)
-    var_time_hac = hac_se * hac_se
-    # Cross-quarter within-firm serial covariance of demeaned loss differentials
-    cross_q_firm_cov = (
-        sum(s * s for s in firm_weighted_res_sum.values()) - within_q_diag_sum
-    ) / (q_count * q_count)
-
-    total_var = max(var_time_hac + max(cross_q_firm_cov, 0.0), var_time_hac, 1e-12)
-    se = math.sqrt(total_var)
-    t_stat = d_bar / se if se > 1e-12 else 0.0
-    p_val = _normal_two_sided_p(t_stat)
+    q_means = [sum(by_q[qid]) / len(by_q[qid]) for qid in ordered_qs]
+    d_bar, se, t_stat, p_val, _ = bartlett_fixed_b_har_test(q_means, max_lag=max_lag)
     return d_bar, se, t_stat, p_val
 
 
@@ -248,8 +453,8 @@ def circular_block_bootstrap_ci(
         draws.append(sum(sampled) / q)
 
     draws.sort()
-    lo = draws[int(0.025 * n_boot)]
-    hi = draws[min(int(0.975 * n_boot), n_boot - 1)]
+    lo = _linear_quantile(draws, 0.025)
+    hi = _linear_quantile(draws, 0.975)
     frac_le_zero = sum(1 for d in draws if d <= 0.0) / n_boot
     frac_ge_zero = sum(1 for d in draws if d >= 0.0) / n_boot
     p_two_sided = min(1.0, 2.0 * min(frac_le_zero, frac_ge_zero))
@@ -442,11 +647,29 @@ def evaluate_model_ladder(
         firms = [str(r["cik"]) for r in rows]
         sources = [_resolve_primary_source_id(r) for r in rows]
         q_ids = [str(r["calendar_quarter"]) for r in rows]
+        q_count_total = max(len(ordered_qs), 1)
+        eq_q_weights = [1.0 / (q_count_total * len(by_q[qid])) for qid in q_ids]
 
-        nw_mean, nw_se, nw_t = newey_west_mean_se(q_paired_gains)
+        nw_mean, nw_se, nw_t, nw_p, qtz_df = bartlett_fixed_b_har_test(q_paired_gains, max_lag=2)
+        _, ewc_se, ewc_t, ewc_p, ewc_df = ewc_har_mean_test(q_paired_gains)
         cl_mean, cl_se, cl_t = two_way_clustered_mean_se(all_paired_gains, firms, q_ids)
         _, cl3_se, cl3_t = three_way_clustered_mean_se(all_paired_gains, firms, sources, q_ids)
+        _, cl2_eq_se, cl2_eq_t = two_way_clustered_mean_se(
+            all_paired_gains, firms, q_ids, weights=eq_q_weights
+        )
+        _, cl3_eq_se, cl3_eq_t = three_way_clustered_mean_se(
+            all_paired_gains, firms, sources, q_ids, weights=eq_q_weights
+        )
+        min_cl2_df = max(1, min(len(set(firms)), len(ordered_qs)) - 1) if len(ordered_qs) >= 2 else 0
+        min_cl3_df = (
+            max(1, min(len(set(firms)), len(set(sources)), len(ordered_qs)) - 1)
+            if len(ordered_qs) >= 2
+            else 0
+        )
+        cl2_eq_p = student_t_two_sided_p(cl2_eq_t, float(min_cl2_df)) if min_cl2_df > 0 else 1.0
+        cl3_eq_p = student_t_two_sided_p(cl3_eq_t, float(min_cl3_df)) if min_cl3_df > 0 else 1.0
         _, qtz_se, qtz_t, qtz_p = qu_timmermann_zhu_panel_epa_test(all_paired_gains, firms, q_ids)
+        qtz_decomp = decompose_qtz_common_vs_idiosyncratic_variance(all_paired_gains, firms, q_ids)
 
         ci2_lo, ci2_hi, boot2_p = circular_block_bootstrap_ci(
             q_paired_gains, block_size=2, n_boot=n_boot, seed=42
@@ -481,6 +704,11 @@ def evaluate_model_ladder(
             },
             "newey_west_se_pp": round(nw_se, 4),
             "newey_west_t_stat": round(nw_t, 3),
+            "newey_west_p_value": round(nw_p, 4),
+            "ewc_har_se_pp": round(ewc_se, 4),
+            "ewc_har_t_stat": round(ewc_t, 3),
+            "ewc_har_p_value": round(ewc_p, 4),
+            "ewc_har_df": ewc_df,
             "block_boot_95ci_pp": [round(ci2_lo, 4), round(ci2_hi, 4)],
             "block_boot_p_value": round(boot2_p, 4),
             "circular_2q_boot_95ci_pp": [round(ci2_lo, 4), round(ci2_hi, 4)],
@@ -490,6 +718,15 @@ def evaluate_model_ladder(
             "qtz_panel_epa_se_pp": round(qtz_se, 4),
             "qtz_panel_epa_t_stat": round(qtz_t, 3),
             "qtz_panel_epa_p_value": round(qtz_p, 4),
+            "qtz_panel_epa_fixed_b_df": round(qtz_df, 2),
+            "qtz_variance_decomposition": qtz_decomp,
+            "two_way_cluster_quarter_equal_se_pp": round(cl2_eq_se, 4),
+            "two_way_cluster_quarter_equal_t_stat": round(cl2_eq_t, 3),
+            "two_way_cluster_quarter_equal_p_value": round(cl2_eq_p, 4),
+            "three_way_cluster_quarter_equal_se_pp": round(cl3_eq_se, 4),
+            "three_way_cluster_quarter_equal_t_stat": round(cl3_eq_t, 3),
+            "three_way_cluster_quarter_equal_p_value": round(cl3_eq_p, 4),
+            "three_way_cluster_min_clusters_df": min_cl3_df,
             f"paired_mae_gain_vs_{benchmark_key}_pooled_pp": round(cl_mean, 4),
             "two_way_cluster_se_pp": round(cl_se, 4),
             "two_way_cluster_t_stat": round(cl_t, 3),
@@ -530,22 +767,30 @@ def evaluate_v2_headline_decision_criteria(
     mae_n_gbt = float(n_gbt_rep.get("quarter_equal_mae_pp", float("inf"))) if n_gbt_rep else None
 
     c1_95 = None
+    c1_valid = False
     beats_shuffle_95 = False
     if isinstance(challenge1_shuffle_report, dict) and "shuffled_null_95th_pct_pp" in challenge1_shuffle_report:
+        n_mov_src = int(challenge1_shuffle_report.get("n_movable_sources", 0))
+        n_mov_tgt = int(challenge1_shuffle_report.get("n_movable_eval_targets", 0))
         c1_95 = float(challenge1_shuffle_report["shuffled_null_95th_pct_pp"])
-        beats_shuffle_95 = gain_g_vs_a > c1_95
+        if n_mov_src >= 2 and n_mov_tgt >= 1:
+            c1_valid = True
+            beats_shuffle_95 = gain_g_vs_a > c1_95
 
     crit_1_accuracy = gain_g_vs_a > 0.0 and mae_g < mae_a
     crit_2_practical = gain_g_vs_a >= practical_threshold_pp
     crit_3_beats_numerical = mae_g < mae_n
     crit_4_ci_positive = ci2_low > 0.0
 
+    # Proposal Page 9: All four pre-committed criteria INCLUDING the Challenge 01 source-shuffle
+    # 95th percentile hurdle are strictly required for a positive H1 headline claim.
     all_passed = bool(
         crit_1_accuracy
         and crit_2_practical
         and crit_3_beats_numerical
         and crit_4_ci_positive
-        and (beats_shuffle_95 if c1_95 is not None else True)
+        and c1_valid
+        and beats_shuffle_95
     )
     return {
         "headline_h1_supported": all_passed,
@@ -557,7 +802,8 @@ def evaluate_v2_headline_decision_criteria(
         "g_also_beats_nonlinear_n_gbt": (mae_g < mae_n_gbt) if mae_n_gbt is not None else None,
         "criterion_4_circular_2q_ci_lower_gt_zero": crit_4_ci_positive,
         "circular_2q_boot_95ci_pp": ci2,
-        "criterion_5_exceeds_challenge1_shuffle_95pct": beats_shuffle_95 if c1_95 is not None else None,
+        "challenge1_shuffle_valid_and_movable": c1_valid,
+        "criterion_5_exceeds_challenge1_shuffle_95pct": beats_shuffle_95,
         "challenge1_shuffle_95th_pct_pp": round(c1_95, 4) if c1_95 is not None else None,
     }
 

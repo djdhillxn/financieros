@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -94,13 +95,20 @@ def _load_panel_parquet_pair(panel_dir: Path, tag: str) -> list[dict[str, Any]] 
     return None
 
 
+def _resolve_start_year(args: argparse.Namespace, cfg: Any) -> int:
+    if getattr(args, "start_year", None) is not None:
+        return int(args.start_year)
+    return int(cfg.storage.default_start_year)
+
+
 def cmd_ingest_panel(args: argparse.Namespace) -> None:
     cfg = load_protocol(args.config)
+    eff_start_year = _resolve_start_year(args, cfg)
     run_bulk_panel_build(
         cfg=cfg,
         scratch_dir=args.scratch_dir or cfg.storage.colab_scratch_dir,
         drive_dir=args.drive_dir or cfg.storage.colab_drive_dir,
-        start_year=args.start_year,
+        start_year=eff_start_year,
         user_agent=args.user_agent,
     )
 
@@ -257,7 +265,7 @@ def cmd_run_student(args: argparse.Namespace) -> None:
         teacher_parquet=tch_pq,
         drive_dir=drive,
         chronobert_template=cfg.models.chronobert_repo_template,
-        eval_start_year=max(2018, args.start_year + 2),
+        eval_start_year=max(2018, _resolve_start_year(args, cfg) + 2),
         max_length=min(cfg.models.chronobert_max_length, 2048),
         use_neutered_input=True,
         output_tag="masked",
@@ -313,7 +321,7 @@ def cmd_run_lookahead_audit(args: argparse.Namespace) -> None:
         teacher_parquet=tch_un_pq,
         drive_dir=drive,
         chronobert_template=cfg.models.chronobert_repo_template,
-        eval_start_year=max(2018, args.start_year + 2),
+        eval_start_year=max(2018, _resolve_start_year(args, cfg) + 2),
         max_length=min(cfg.models.chronobert_max_length, 2048),
         use_neutered_input=False,
         output_tag="unmasked",
@@ -1021,6 +1029,7 @@ def cmd_run_v2_sealed_eval(args: argparse.Namespace) -> None:
     from earnings_readthrough.eval.qc_gates import (
         assert_sealed_eval_authorized,
         load_pre_test_qc_decision,
+        mask_unsealed_language_outputs_for_gate3_halt,
     )
     from earnings_readthrough.eval.stress_tests import (
         extract_f5_wins_and_failures_casebook,
@@ -1074,6 +1083,7 @@ def cmd_run_v2_sealed_eval(args: argparse.Namespace) -> None:
 
     if auth_mode == "numerical_and_extraction_only":
         # Proposal Page 9: "If D fails, report extraction and numerical results only."
+        scored, diag = mask_unsealed_language_outputs_for_gate3_halt(scored, diag)
         v2_models: tuple[str, ...] = ("z", "p", "o", "n", "n_gbt")
         bmk_key = "n"
     else:
@@ -1098,6 +1108,11 @@ def cmd_run_v2_sealed_eval(args: argparse.Namespace) -> None:
         challenges: dict[str, Any] = {
             "status": "language_claims_halted_by_pre_test_qc_gate3_report_numerical_and_extraction_only"
         }
+        casebook: dict[str, Any] = {
+            "comparison_mode": "withheld_by_qc_gate3_numerical_only",
+            "top_wins_g_over_a": [],
+            "top_failures_g_worse_than_a": [],
+        }
     else:
         challenges = run_v2_predetermined_challenges(
             scored,
@@ -1109,7 +1124,7 @@ def cmd_run_v2_sealed_eval(args: argparse.Namespace) -> None:
             active_interactions=qc_dec.active_interactions,
             h2_enabled_by_qc=qc_dec.h2_competition_test_enabled,
         )
-    casebook = extract_f5_wins_and_failures_casebook(scored, ("historical_test",), top_k=25)
+        casebook = extract_f5_wins_and_failures_casebook(scored, ("historical_test",), top_k=25)
 
     zip_p = export_results_bundle(
         scored_rows=scored,
@@ -1120,12 +1135,14 @@ def cmd_run_v2_sealed_eval(args: argparse.Namespace) -> None:
         out_dir=drive / "results_v2_sealed",
         bundle_zip_name="v2_results_bundle.zip",
         cohort_flow_ledger={
+            "cohort_flow_summary": tables_obj.cohort_flow_summary,
             "graph_diagnostics": tables_obj.graph_diagnostics,
             "attrition_ledger_count": len(tables_obj.attrition_ledger),
         },
         pre_test_qc_decision=asdict(qc_dec),
         h2_directional_slopes=challenges.get("h2_directional_transfer_slopes"),
         include_interactive_inspector=True,
+        config_path=args.config,
     )
     print("[v2-sealed-eval] Exported complete V2 bundle (Figures 1-5 + Interactive HTML Inspector) ->", zip_p)
 
@@ -1134,6 +1151,8 @@ def cmd_archive_prospective_forecasts(args: argparse.Namespace) -> None:
     from datetime import datetime, timezone
     import hashlib
     import pandas as pd
+    from earnings_readthrough.eval.bundle_exporter import build_reproducibility_manifest
+    from earnings_readthrough.pit_clock import parse_iso_et
 
     cfg = load_protocol(args.config)
     drive = Path(args.drive_dir or cfg.storage.colab_drive_dir)
@@ -1141,31 +1160,69 @@ def cmd_archive_prospective_forecasts(args: argparse.Namespace) -> None:
     if not csv_p.exists():
         raise FileNotFoundError(f"{csv_p} not found; generate predictions before archiving prospective manifest.")
 
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_utc = datetime.now(timezone.utc)
+    now_iso = now_utc.isoformat()
     rows = pd.read_csv(csv_p).to_dict("records")
-    prospective = []
+    prospective: list[dict[str, Any]] = []
+    n_pre_reveal = 0
+
+    def _clean_val(v: Any) -> Any:
+        if isinstance(v, float) and math.isnan(v):
+            return None
+        return v
+
     for r in rows:
         if str(r.get("split_name")) == "prospective_post_cutoff_holdout":
+            rev_raw = _clean_val(r.get("target_earliest_reveal_et"))
+            pre_reveal = True
+            if rev_raw:
+                try:
+                    rev_dt = parse_iso_et(str(rev_raw))
+                    pre_reveal = now_utc < rev_dt.astimezone(timezone.utc)
+                except Exception:
+                    pre_reveal = False
+            if pre_reveal:
+                n_pre_reveal += 1
             prospective.append(
                 {
-                    "cik": r.get("cik"),
-                    "ticker": r.get("ticker"),
-                    "calendar_quarter": r.get("calendar_quarter"),
-                    "forecast_tau_et": r.get("forecast_tau_et"),
-                    "primary_source_cik": r.get("primary_source_cik"),
-                    "pred_p_pp": r.get("pred_p_pp"),
-                    "pred_o_pp": r.get("pred_o_pp"),
-                    "pred_n_pp": r.get("pred_n_pp"),
-                    "pred_a_pp": r.get("pred_a_pp"),
-                    "pred_g_pp": r.get("pred_g_pp"),
+                    "row_id": _clean_val(r.get("row_id")),
+                    "cik": _clean_val(r.get("cik")),
+                    "ticker": _clean_val(r.get("ticker")),
+                    "sic": _clean_val(r.get("sic")),
+                    "calendar_quarter": _clean_val(r.get("calendar_quarter")),
+                    "primary_source_cik": _clean_val(r.get("primary_source_cik")),
+                    "primary_source_ticker": _clean_val(r.get("primary_source_ticker")),
+                    "primary_source_8k_accession": _clean_val(r.get("primary_source_8k_accession")),
+                    "primary_source_ex99_sha256": _clean_val(r.get("primary_source_ex99_sha256")),
+                    "primary_source_available_et": _clean_val(r.get("primary_source_available_et")),
+                    "forecast_tau_et": _clean_val(r.get("forecast_tau_et")),
+                    "target_earliest_reveal_et": rev_raw,
+                    "archived_before_target_reveal": pre_reveal,
+                    "b_target_pp": _clean_val(r.get("b_target_pp")),
+                    "primary_source_surprise_pp": _clean_val(r.get("primary_source_surprise_pp")),
+                    "source_D_score": _clean_val(r.get("source_D_score")),
+                    "source_C_score": _clean_val(r.get("source_C_score")),
+                    "source_F_score": _clean_val(r.get("source_F_score")),
+                    "pred_p_pp": _clean_val(r.get("pred_p_pp")),
+                    "pred_o_pp": _clean_val(r.get("pred_o_pp")),
+                    "pred_n_pp": _clean_val(r.get("pred_n_pp")),
+                    "pred_n_gbt_pp": _clean_val(r.get("pred_n_gbt_pp")),
+                    "pred_a_pp": _clean_val(r.get("pred_a_pp")),
+                    "pred_g_capacity_pp": _clean_val(r.get("pred_g_capacity_pp")),
+                    "pred_g_dict_pp": _clean_val(r.get("pred_g_dict_pp")),
+                    "pred_g_pp": _clean_val(r.get("pred_g_pp")),
                 }
             )
+    repro = build_reproducibility_manifest({"protocol_id": cfg.protocol_id}, config_path=args.config)
     canonical = json.dumps(prospective, sort_keys=True)
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     manifest = {
         "protocol_id": cfg.protocol_id,
+        "protocol_config_sha256": repro.get("protocol_config_sha256"),
+        "git_commit_sha": (repro.get("source_control") or {}).get("git_commit_sha"),
         "archived_at_utc": now_iso,
         "n_forecasts": len(prospective),
+        "n_strictly_pre_reveal_forecasts": n_pre_reveal,
         "forecasts_sha256": digest,
         "forecasts": prospective,
     }
@@ -1179,7 +1236,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config", type=str, default=str(_default_config_path()))
     p.add_argument("--drive-dir", type=str, default=None)
     p.add_argument("--scratch-dir", type=str, default=None)
-    p.add_argument("--start-year", type=int, default=2016)
+    p.add_argument(
+        "--start-year",
+        type=int,
+        default=None,
+        help="Override panel start year (defaults to `storage.default_start_year` in config: 2011 for V2, 2016 for V1).",
+    )
     p.add_argument("--user-agent", type=str, default=DEFAULT_USER_AGENT)
     p.add_argument("--teacher-model", type=str, default=None)
     p.add_argument("--permutations", type=int, default=1000)

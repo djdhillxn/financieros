@@ -19,7 +19,12 @@ from __future__ import annotations
 import statistics
 from typing import Any
 
-from earnings_readthrough.eval.metrics import circular_block_bootstrap_ci, newey_west_mean_se
+from earnings_readthrough.eval.metrics import (
+    bartlett_fixed_b_har_test,
+    circular_block_bootstrap_ci,
+    ewc_har_mean_test,
+    newey_west_mean_se,
+)
 from earnings_readthrough.models.linear_huber import RegularizedHuberModel
 from earnings_readthrough.models.revision_ladder import (
     A_FEATURE_NAMES,
@@ -27,6 +32,17 @@ from earnings_readthrough.models.revision_ladder import (
     compute_quarter_end_training_cutoff_et,
     is_training_row_revealed_by_quarter_freeze,
 )
+
+
+def _resolve_source_release_key(row: dict[str, Any]) -> str:
+    """Resolve unique primary source disclosure key so multi-target fan-out never inflates source support."""
+    acc = row.get("primary_source_8k_accession")
+    if acc:
+        return str(acc)
+    scik = row.get("primary_source_cik")
+    if scik:
+        return f"{scik}_{row.get('calendar_quarter', '')}"
+    return f"{row.get('cik', '')}_{row.get('calendar_quarter', '')}"
 
 
 def evaluate_h2_directional_transfer_slopes(
@@ -41,6 +57,7 @@ def evaluate_h2_directional_transfer_slopes(
     min_warmup_quarters: int = 4,
     min_train_rows: int = 12,
     min_positive_train_support: int = 5,
+    min_eval_quarters: int = 2,
     n_boot: int = 5000,
 ) -> dict[str, Any]:
     """Compute matched-quarter counterfactual marginal transfer slopes (`+1 pp` vs `0 pp` peer surprise)
@@ -70,6 +87,8 @@ def evaluate_h2_directional_transfer_slopes(
 
     realized_d_ratios: list[float] = []
     realized_c_ratios: list[float] = []
+    eval_pos_d_sources: set[str] = set()
+    eval_pos_c_sources: set[str] = set()
 
     for cal_q in ordered_qs:
         cur_rows = by_q[cal_q]
@@ -91,8 +110,20 @@ def evaluate_h2_directional_transfer_slopes(
         ]
 
         if cur_eval and len(elig_tr) >= min_train_rows:
-            pos_d_vals = [float(hr.get("source_D_score", 0.0)) for hr in elig_tr if float(hr.get("source_D_score", 0.0)) > 0.0]
-            pos_c_vals = [float(hr.get("source_C_score", 0.0)) for hr in elig_tr if float(hr.get("source_C_score", 0.0)) > 0.0]
+            # Deduplicate training support by DISTINCT primary source disclosure (immune to target fan-out!)
+            pos_d_by_src: dict[str, float] = {}
+            pos_c_by_src: dict[str, float] = {}
+            for hr in elig_tr:
+                s_key = _resolve_source_release_key(hr)
+                d_hr = float(hr.get("source_D_score", 0.0))
+                c_hr = float(hr.get("source_C_score", 0.0))
+                if d_hr > 0.0 and s_key not in pos_d_by_src:
+                    pos_d_by_src[s_key] = d_hr
+                if c_hr > 0.0 and s_key not in pos_c_by_src:
+                    pos_c_by_src[s_key] = c_hr
+
+            pos_d_vals = list(pos_d_by_src.values())
+            pos_c_vals = list(pos_c_by_src.values())
             if len(pos_d_vals) >= min_positive_train_support and len(pos_c_vals) >= min_positive_train_support:
                 med_pos_d = float(statistics.median(pos_d_vals))
                 med_pos_c = float(statistics.median(pos_c_vals))
@@ -188,6 +219,8 @@ def evaluate_h2_directional_transfer_slopes(
 
                 quarterly_breakdown[cal_q] = {
                     "n_targets": len(cur_eval),
+                    "n_distinct_pos_D_train_sources": len(pos_d_vals),
+                    "n_distinct_pos_C_train_sources": len(pos_c_vals),
                     "median_pos_D_train": round(med_pos_d, 4),
                     "median_pos_C_train": round(med_pos_c, 4),
                     "marginal_slope_D_pp_per_1pp": round(sd_q, 4),
@@ -198,6 +231,13 @@ def evaluate_h2_directional_transfer_slopes(
 
                 # Empirical realized transfer check on non-trivial surprises (|s| >= 1.0 pp)
                 for cr in cur_eval:
+                    sk_eval = _resolve_source_release_key(cr)
+                    d_v = float(cr.get("source_D_score", 0.0))
+                    c_v = float(cr.get("source_C_score", 0.0))
+                    if d_v > 0.0:
+                        eval_pos_d_sources.add(sk_eval)
+                    if c_v > 0.0:
+                        eval_pos_c_sources.add(sk_eval)
                     s_val = float(cr.get("primary_source_surprise_pp", 0.0))
                     if abs(s_val) < 1.0:
                         continue
@@ -207,8 +247,6 @@ def evaluate_h2_directional_transfer_slopes(
                             float(cr["y_target_pp"]) - float(cr.get("b_target_pp", cr["y_lag1_pp"])),
                         )
                     )
-                    d_v = float(cr.get("source_D_score", 0.0))
-                    c_v = float(cr.get("source_C_score", 0.0))
                     if d_v > 0.0 and c_v == 0.0:
                         realized_d_ratios.append(r_val / s_val)
                     elif c_v > 0.0 and d_v == 0.0:
@@ -216,27 +254,42 @@ def evaluate_h2_directional_transfer_slopes(
 
         history_pool.extend(cur_rows)
 
-    if not q_slope_diff_dc:
+    if len(q_slope_diff_dc) < max(1, int(min_eval_quarters)):
         return {
-            "status": "withheld_insufficient_common_support",
+            "status": (
+                "withheld_insufficient_common_support"
+                if not q_slope_diff_dc
+                else "withheld_insufficient_evaluated_quarters"
+            ),
             "h2_evaluated": False,
-            "reason": f"Fewer than {min_positive_train_support} positive D or C training observations.",
+            "n_quarters_meeting_support": len(q_slope_diff_dc),
+            "reason": (
+                f"Fewer than {min_positive_train_support} distinct positive D or C training source disclosures "
+                f"(or fewer than {min_eval_quarters} qualifying evaluation quarters)."
+            ),
         }
 
-    mean_d, se_d, t_d = newey_west_mean_se(q_slope_d)
-    mean_c, se_c, t_c = newey_west_mean_se(q_slope_c)
+    mean_d, se_d, t_d, p_har_d, _ = bartlett_fixed_b_har_test(q_slope_d)
+    mean_c, se_c, t_c, p_har_c, _ = bartlett_fixed_b_har_test(q_slope_c)
     mean_0, _, _ = newey_west_mean_se(q_slope_neutral)
-    mean_diff, se_diff, t_diff = newey_west_mean_se(q_slope_diff_dc)
+    mean_diff, se_diff, t_diff, p_har_diff, har_df = bartlett_fixed_b_har_test(q_slope_diff_dc)
+    _, ewc_se_diff, ewc_t_diff, ewc_p_diff, ewc_df = ewc_har_mean_test(q_slope_diff_dc)
 
     ci_d_lo, ci_d_hi, p_d = circular_block_bootstrap_ci(q_slope_d, block_size=2, n_boot=n_boot, seed=42)
     ci_c_lo, ci_c_hi, p_c = circular_block_bootstrap_ci(q_slope_c, block_size=2, n_boot=n_boot, seed=43)
     ci_diff_lo, ci_diff_hi, p_diff = circular_block_bootstrap_ci(
         q_slope_diff_dc, block_size=2, n_boot=n_boot, seed=44
     )
+    ci4_diff_lo, ci4_diff_hi, p4_diff = circular_block_bootstrap_ci(
+        q_slope_diff_dc, block_size=4, n_boot=n_boot, seed=45
+    )
 
-    if ci_c_hi < 0.0:
+    h2a_ordering_ok = bool(mean_diff > 0.0 and ci_diff_lo > 0.0)
+    h2b_negative_c_ok = bool(mean_c < 0.0 and ci_c_hi < 0.0)
+
+    if h2b_negative_c_ok:
         comp_regime = "genuinely_negative_competitive_transfer"
-    elif mean_c < mean_d and ci_diff_lo > 0.0:
+    elif h2a_ordering_ok:
         comp_regime = "attenuated_or_null_transfer_relative_to_shared_demand"
     else:
         comp_regime = "indistinguishable_on_available_sample"
@@ -245,19 +298,36 @@ def evaluate_h2_directional_transfer_slopes(
         "status": "evaluated",
         "h2_evaluated": True,
         "n_quarters_evaluated": len(q_slope_diff_dc),
+        "n_distinct_eval_pos_D_sources": len(eval_pos_d_sources),
+        "n_distinct_eval_pos_C_sources": len(eval_pos_c_sources),
+        "low_eval_C_source_warning": len(eval_pos_c_sources) < 3,
         "mean_marginal_slope_shared_demand_D": round(mean_d, 4),
         "slope_D_circular_2q_95ci": [round(ci_d_lo, 4), round(ci_d_hi, 4)],
+        "slope_D_boot_p_value": round(p_d, 4),
         "slope_D_newey_west_t": round(t_d, 3),
+        "slope_D_fixed_b_har_p_value": round(p_har_d, 4),
         "mean_marginal_slope_competition_C": round(mean_c, 4),
         "slope_C_circular_2q_95ci": [round(ci_c_lo, 4), round(ci_c_hi, 4)],
+        "slope_C_boot_p_value": round(p_c, 4),
         "slope_C_newey_west_t": round(t_c, 3),
+        "slope_C_fixed_b_har_p_value": round(p_har_c, 4),
         "mean_marginal_slope_neutral_no_driver": round(mean_0, 4),
         "h2_slope_gap_D_minus_C": round(mean_diff, 4),
         "h2_slope_gap_circular_2q_95ci": [round(ci_diff_lo, 4), round(ci_diff_hi, 4)],
+        "h2_slope_gap_circular_4q_95ci": [round(ci4_diff_lo, 4), round(ci4_diff_hi, 4)],
         "h2_slope_gap_boot_p_value": round(p_diff, 4),
+        "h2_slope_gap_4q_boot_p_value": round(p4_diff, 4),
         "h2_slope_gap_newey_west_se": round(se_diff, 4),
         "h2_slope_gap_newey_west_t": round(t_diff, 3),
-        "h2_directional_ordering_supported": bool(mean_diff > 0.0 and ci_diff_lo > 0.0),
+        "h2_slope_gap_fixed_b_har_p_value": round(p_har_diff, 4),
+        "h2_slope_gap_fixed_b_df": round(har_df, 2),
+        "h2_slope_gap_ewc_har_se": round(ewc_se_diff, 4),
+        "h2_slope_gap_ewc_har_t": round(ewc_t_diff, 3),
+        "h2_slope_gap_ewc_har_p_value": round(ewc_p_diff, 4),
+        "h2_slope_gap_ewc_har_df": ewc_df,
+        "h2_directional_ordering_supported": h2a_ordering_ok,
+        "h2a_directional_ordering_supported": h2a_ordering_ok,
+        "h2b_negative_competitive_transfer_supported": h2b_negative_c_ok,
         "competitive_transfer_regime": comp_regime,
         "realized_unconditional_ratio_check": {
             "n_pure_D_events_abs_s_ge_1pp": len(realized_d_ratios),

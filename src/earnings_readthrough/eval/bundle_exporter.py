@@ -11,8 +11,16 @@ chart) into a single lightweight archive.
 from __future__ import annotations
 
 import csv
+from datetime import datetime, timezone
+import hashlib
+import html
+import importlib.metadata
 import json
 from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
 from typing import Any
 import zipfile
 
@@ -45,6 +53,8 @@ def _build_markdown_summary(
     model_diagnostics: dict[str, Any],
     falsification_report: dict[str, Any],
     h2_report: dict[str, Any] | None = None,
+    casebook: dict[str, Any] | None = None,
+    cohort_flow_ledger: dict[str, Any] | None = None,
 ) -> str:
     lines: list[str] = ["# Learning to Read Across Firms — Empirical Results Summary", ""]
     hp = model_diagnostics.get("hyperparams_used")
@@ -59,6 +69,8 @@ def _build_markdown_summary(
             f"`Huber delta = {model_diagnostics.get('huber_delta_pp', 5.0)} pp`, "
             f"`Active Interactions = {model_diagnostics.get('active_interactions', ['D', 'C'])}`"
         )
+        if model_diagnostics.get("sealed_authorization_mode"):
+            lines.append(f"- **Pre-Test QC Gate Authorization Mode:** `{model_diagnostics['sealed_authorization_mode']}`")
         lines.append("")
 
     headline = falsification_report.get("headline_decision_criteria")
@@ -67,8 +79,25 @@ def _build_markdown_summary(
         lines.append(
             f"- **Overall `H1` Supported:** `{headline.get('headline_h1_supported')}` "
             f"(`Delta(G vs A) = {headline.get('gain_g_vs_a_quarter_mean_pp', 0.0):+.4f} pp`, "
-            f"2Q Circular Block 95% CI `{headline.get('circular_2q_boot_95ci_pp')}`)"
+            f"2Q Circular Block 95% CI `{headline.get('circular_2q_boot_95ci_pp')}`, "
+            f"Challenge 01 Valid/Passed: `{headline.get('criterion_5_exceeds_challenge1_shuffle_95pct')}`)"
         )
+        tax = falsification_report.get("empirical_outcome_taxonomy")
+        if isinstance(tax, dict) and tax.get("outcome_regime"):
+            lines.append(f"- **Pre-Committed Empirical Outcome Regime:** `{tax['outcome_regime']}`")
+            lines.append(f"  - {tax.get('scientific_interpretation', '')}")
+            if tax.get("mandatory_reporting_caveats"):
+                lines.append(f"  - Mandatory Reporting Caveats: `{tax['mandatory_reporting_caveats']}`")
+        lines.append("")
+
+    flow_rows = _extract_cohort_flow_rows(cohort_flow_ledger)
+    if flow_rows:
+        lines.append("## Cohort Flow & Attrition Table (`SIC 35–38`)")
+        lines.append("")
+        lines.append("| Stage | Observations | Notes |")
+        lines.append("| :--- | :---: | :--- |")
+        for fr in flow_rows:
+            lines.append(f"| `{fr['stage']}` | {fr['count']} | {fr['notes']} |")
         lines.append("")
 
     for tname, tbl in summary_tables.items():
@@ -82,16 +111,21 @@ def _build_markdown_summary(
         )
         lines.append("")
         lines.append(
-            f"| Model | Q-Equal MAE (pp) | Gain vs `{bmk.upper()}` (pp) | 2Q Block 95% CI | QTZ EPA t | 3-Way Cluster t | Pos Qs |"
+            f"| Model | Q-Equal MAE (pp) | Gain vs `{bmk.upper()}` (pp) | 2Q Block 95% CI | QTZ EPA t | EWC HAR t | Q-Eq 3-Way Cluster t | Pos Qs |"
         )
-        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
         for mk, md in tbl["models"].items():
             ci2 = md.get("circular_2q_boot_95ci_pp", md.get("block_boot_95ci_pp", [0.0, 0.0]))
+            cl3_eq_t = md.get(
+                "three_way_cluster_quarter_equal_t_stat",
+                md.get("three_way_cluster_t_stat", md.get("two_way_cluster_t_stat", 0.0)),
+            )
+            ewc_t = md.get("ewc_har_t_stat", md.get("newey_west_t_stat", 0.0))
             lines.append(
                 f"| `{mk.upper()}` | {md.get('quarter_equal_mae_pp')} | "
                 f"{md.get(gain_key, 0.0):+.4f} | [{ci2[0]:+.3f}, {ci2[1]:+.3f}] | "
                 f"{md.get('qtz_panel_epa_t_stat', md.get('two_way_cluster_t_stat', 0.0)):.2f} | "
-                f"{md.get('three_way_cluster_t_stat', md.get('two_way_cluster_t_stat', 0.0)):.2f} | "
+                f"{ewc_t:.2f} | {cl3_eq_t:.2f} | "
                 f"{md.get('positive_quarters_count', 0)}/{tbl.get('n_quarters', 0)} |"
             )
         lines.append("")
@@ -99,11 +133,13 @@ def _build_markdown_summary(
     c1 = falsification_report.get("challenge_01_source_explanation_shuffle")
     if isinstance(c1, dict) and "actual_g_vs_a_gain_pp" in c1:
         lines.append("## V2 Predetermined Challenges (`01–03`)")
+        cell_diag = c1.get("cell_size_diagnostics") or {}
         lines.append(
             f"- **Challenge 01 (Within-`SIC2 x Quarter` Joint `A & G` Source Shuffle, `{c1.get('n_permutations')}x`):** "
             f"Actual `Delta(G vs A) = {c1.get('actual_g_vs_a_gain_pp'):+.4f} pp` vs. Shuffled 95th Pct "
             f"`{c1.get('shuffled_null_95th_pct_pp'):+.4f} pp` (`p = {c1.get('fisher_randomization_p_value')}`, "
-            f"Movable Source Fraction `{c1.get('movable_source_fraction')}`)"
+            f"Movable Source Fraction `{c1.get('movable_source_fraction')}`, "
+            f"`log10(Distinct Perms) = {cell_diag.get('eval_log10_distinct_permutations', 'n/a')}`)"
         )
 
     eff_h2 = h2_report or falsification_report.get("h2_directional_transfer_slopes")
@@ -111,7 +147,8 @@ def _build_markdown_summary(
         lines.append(
             f"- **H2 Directional Transfer Slopes:** Shared Demand `Slope_D = {eff_h2.get('mean_marginal_slope_shared_demand_D'):+.4f}` "
             f"vs. Competition `Slope_C = {eff_h2.get('mean_marginal_slope_competition_C'):+.4f}` "
-            f"(`Gap = {eff_h2.get('h2_slope_gap_D_minus_C'):+.4f}`, Regime: `{eff_h2.get('competitive_transfer_regime')}`)"
+            f"(`Gap = {eff_h2.get('h2_slope_gap_D_minus_C'):+.4f}`, `H2a Ordering = {eff_h2.get('h2a_directional_ordering_supported')}`, "
+            f"`H2b Negative C = {eff_h2.get('h2b_negative_competitive_transfer_supported')}`, Regime: `{eff_h2.get('competitive_transfer_regime')}`)"
         )
 
     f1 = falsification_report.get("f1_within_quarter_sector_explanation_shuffle")
@@ -128,6 +165,53 @@ def _build_markdown_summary(
             f"- **F3 True Out-of-Sector Re-Fitted LOSO Gain vs. M3:** "
             f"`{f3['pooled_true_out_of_sector_loso_gain_vs_m3_pp']:+.4f} pp`"
         )
+
+    if isinstance(casebook, dict):
+        v2_wins = casebook.get("top_wins_g_over_a") or []
+        v2_fails = casebook.get("top_failures_g_worse_than_a") or []
+        if v2_wins or v2_fails:
+            lines.append("")
+            lines.append("## Out-of-Sample Case Studies & Mandatory Two Failure Cases (`Model G` vs. `Model A`)")
+            if v2_wins:
+                lines.append("")
+                lines.append("### Representative Conditional Wins (`|e_A| - |e_G| > 0`)")
+                for idx_w, cw in enumerate(v2_wins[:2], start=1):
+                    quote_w = (
+                        cw.get("source_D_span_text")
+                        or cw.get("source_C_span_text")
+                        or cw.get("source_F_span_text")
+                        or "Unattributed numerical peer release"
+                    )
+                    lines.append(
+                        f"{idx_w}. **`{cw.get('primary_source_ticker')}` -> `{cw.get('target_ticker')}` (`{cw.get('calendar_quarter')}`, "
+                        f"Cutoff `{str(cw.get('forecast_tau_et', ''))[:10]}`):** "
+                        f"Source surprise `s = {cw.get('primary_source_surprise_pp', 0.0):+.2f} pp` "
+                        f"(`D={cw.get('source_D_score', 0.0):.2f}, C={cw.get('source_C_score', 0.0):.2f}, F={cw.get('source_F_score', 0.0):.2f}`). "
+                        f"Actual `{cw.get('actual_yoy_pp', 0.0):+.2f} pp` | `Model A = {cw.get('pred_a_pp', 0.0):+.2f} pp` vs. "
+                        f"`Model G = {cw.get('pred_g_pp', 0.0):+.2f} pp` (**Gain `{cw.get('g_error_reduction_vs_a_pp', 0.0):+.2f} pp`**). "
+                        f"Evidence (`{cw.get('primary_source_8k_accession', 'EX-99.1')}`): *\"{quote_w[:220]}\"*"
+                    )
+            if v2_fails:
+                lines.append("")
+                lines.append("### Mandatory Failure Cases (`|e_A| - |e_G| < 0`, Proposal Page 10)")
+                for idx_f, cf in enumerate(v2_fails[:2], start=1):
+                    quote_f = (
+                        cf.get("source_D_span_text")
+                        or cf.get("source_C_span_text")
+                        or cf.get("source_F_span_text")
+                        or cf.get("source_offsetting_span_text")
+                        or "No explicit driver span"
+                    )
+                    lines.append(
+                        f"{idx_f}. **`{cf.get('primary_source_ticker')}` -> `{cf.get('target_ticker')}` (`{cf.get('calendar_quarter')}`, "
+                        f"Cutoff `{str(cf.get('forecast_tau_et', ''))[:10]}`):** "
+                        f"Source surprise `s = {cf.get('primary_source_surprise_pp', 0.0):+.2f} pp` "
+                        f"(`D={cf.get('source_D_score', 0.0):.2f}, C={cf.get('source_C_score', 0.0):.2f}, F={cf.get('source_F_score', 0.0):.2f}`, "
+                        f"`Offsetting={cf.get('source_has_offsetting_driver', 0)}`). "
+                        f"Actual `{cf.get('actual_yoy_pp', 0.0):+.2f} pp` | `Model A = {cf.get('pred_a_pp', 0.0):+.2f} pp` vs. "
+                        f"`Model G = {cf.get('pred_g_pp', 0.0):+.2f} pp` (**Error Increase `{cf.get('g_error_reduction_vs_a_pp', 0.0):+.2f} pp`**). "
+                        f"Evidence (`{cf.get('primary_source_8k_accession', 'EX-99.1')}`): *\"{quote_f[:220]}\"*"
+                    )
     lines.append("")
     return "\n".join(lines)
 
@@ -357,8 +441,16 @@ def _render_publication_figures(
                 clrs = ["#0f766e" if v >= 0.0 else "#be123c" for v in q_vals]
 
                 fig, ax = plt.subplots(figsize=(9.2, 4.3))
+                mean_dq = sum(q_vals) / len(q_vals)
                 ax.axhline(0.0, color="#0f172a", linewidth=1.0)
                 ax.axhline(0.10, color="#0284c7", linestyle="--", linewidth=1.1, label="+0.10 pp Practical Hurdle")
+                ax.axhline(
+                    mean_dq,
+                    color="#0f766e",
+                    linestyle=":",
+                    linewidth=1.5,
+                    label=f"Q-Equal Mean Delta ({mean_dq:+.3f} pp)",
+                )
                 ax.bar(qs, q_vals, color=clrs, edgecolor="#0f172a", linewidth=0.6)
                 ax.set_ylabel(f"Quarterly Paired MAE Gain ({primary_mk.upper()} vs. {bmk}, pp)")
                 ax.set_title(f"Quarter-by-Quarter Out-of-Sample Paired Forecast Gains ({primary_mk.upper()} vs. {bmk})")
@@ -377,6 +469,248 @@ def _render_publication_figures(
     return rendered
 
 
+def _extract_cohort_flow_rows(cohort_flow_ledger: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Normalize `cohort_flow_summary` into flat `(stage, count, notes)` rows for CSV & Markdown export."""
+    if not isinstance(cohort_flow_ledger, dict):
+        return []
+    summary = cohort_flow_ledger.get("cohort_flow_summary", cohort_flow_ledger)
+    if not isinstance(summary, dict):
+        return []
+    rows: list[dict[str, Any]] = []
+    stage_counts = summary.get("stage_counts") or summary.get("stages")
+    if isinstance(stage_counts, dict):
+        for stg, cnt in stage_counts.items():
+            rows.append({"stage": str(stg), "count": cnt, "notes": "panel_attrition_stage"})
+    elif isinstance(stage_counts, list):
+        for item in stage_counts:
+            if isinstance(item, dict) and "stage" in item:
+                rows.append(
+                    {
+                        "stage": str(item["stage"]),
+                        "count": item.get("count", item.get("n", 0)),
+                        "notes": str(item.get("description") or item.get("reason") or ""),
+                    }
+                )
+    for k, v in summary.items():
+        if k in {"stage_counts", "stages", "graph_diagnostics"}:
+            continue
+        if isinstance(v, (int, float, str)):
+            rows.append({"stage": str(k), "count": v, "notes": "summary_metric"})
+    return rows
+
+
+def _render_standalone_svg_figures(
+    summary_tables: dict[str, Any],
+    out_p: Path,
+) -> list[Path]:
+    """Always render zero-dependency vector SVG plots (`fig5_quarterly_paired_gains.svg` & `fig1_model_ladder_forest.svg`)."""
+    rendered: list[Path] = []
+    tbl_name, target_tbl = _pick_primary_summary_table(summary_tables)
+    m_dict = target_tbl.get("models", {})
+    if not m_dict:
+        return rendered
+
+    bmk = str(target_tbl.get("benchmark", "a"))
+    primary_mk = "g" if "g" in m_dict else ("m5" if "m5" in m_dict else ("n" if "n" in m_dict else None))
+
+    # 1) Figure 5 SVG: Quarter-by-Quarter Paired Error Differential Bar Chart (Proposal Page 10 mandatory plot)
+    if primary_mk and isinstance(m_dict.get(primary_mk, {}).get("quarterly_paired_gains_pp"), dict):
+        q_map = m_dict[primary_mk]["quarterly_paired_gains_pp"]
+        if q_map:
+            qs = list(q_map.keys())
+            vals = [float(q_map[q]) for q in qs]
+            mean_v = sum(vals) / len(vals)
+            max_abs = max(0.25, max(abs(v) for v in vals), abs(mean_v), 0.12) * 1.18
+            w, h = 820, 360
+            ml, mr, mt, mb = 68, 28, 48, 72
+            pw, ph = w - ml - mr, h - mt - mb
+
+            def _y_px(val: float) -> float:
+                return mt + (max_abs - val) / (2.0 * max_abs) * ph
+
+            y0 = _y_px(0.0)
+            y_hurdle = _y_px(0.10)
+            y_mean = _y_px(mean_v)
+            step_x = pw / max(len(qs), 1)
+            bar_w = max(8.0, min(36.0, step_x * 0.64))
+
+            bars_svg: list[str] = []
+            for idx, (ql, v) in enumerate(zip(qs, vals)):
+                cx = ml + (idx + 0.5) * step_x
+                bx = cx - 0.5 * bar_w
+                yv = _y_px(v)
+                top = min(y0, yv)
+                bh = max(1.5, abs(yv - y0))
+                fill = "#0f766e" if v >= 0.0 else "#be123c"
+                bars_svg.append(
+                    f'<rect x="{bx:.1f}" y="{top:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" '
+                    f'fill="{fill}" stroke="#0f172a" stroke-width="0.7" />'
+                )
+                bars_svg.append(
+                    f'<text x="{cx:.1f}" y="{h - mb + 18:.1f}" font-size="10.5" fill="#334155" '
+                    f'text-anchor="end" transform="rotate(-35 {cx:.1f} {h - mb + 18:.1f})">{html.escape(ql)}</text>'
+                )
+
+            svg5 = f"""<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" font-family="-apple-system,Segoe UI,Roboto,Arial,sans-serif">
+  <rect width="{w}" height="{h}" fill="#ffffff" />
+  <text x="{w / 2:.1f}" y="26" text-anchor="middle" font-size="14" font-weight="600" fill="#0f172a">Quarter-by-Quarter Out-of-Sample Paired MAE Gain ({html.escape(primary_mk.upper())} vs. {html.escape(bmk.upper())}, pp)</text>
+  <line x1="{ml}" y1="{mt}" x2="{ml}" y2="{h - mb}" stroke="#94a3b8" stroke-width="1" />
+  <line x1="{ml}" y1="{y0:.1f}" x2="{w - mr}" y2="{y0:.1f}" stroke="#0f172a" stroke-width="1.2" />
+  <line x1="{ml}" y1="{y_hurdle:.1f}" x2="{w - mr}" y2="{y_hurdle:.1f}" stroke="#0284c7" stroke-width="1.1" stroke-dasharray="5,4" />
+  <text x="{w - mr - 4}" y="{y_hurdle - 4:.1f}" text-anchor="end" font-size="10" fill="#0284c7">+0.10 pp Practical Hurdle</text>
+  <line x1="{ml}" y1="{y_mean:.1f}" x2="{w - mr}" y2="{y_mean:.1f}" stroke="#0f766e" stroke-width="1.3" stroke-dasharray="2,3" />
+  <text x="{ml + 6}" y="{max(mt + 12, y_mean - 5):.1f}" font-size="10.5" font-weight="600" fill="#0f766e">Mean Delta = {mean_v:+.3f} pp</text>
+  <text x="{ml - 8}" y="{mt + 6}" text-anchor="end" font-size="10" fill="#475569">{max_abs:+.2f}</text>
+  <text x="{ml - 8}" y="{y0 + 4:.1f}" text-anchor="end" font-size="10" fill="#0f172a">0.00</text>
+  <text x="{ml - 8}" y="{h - mb}" text-anchor="end" font-size="10" fill="#475569">{-max_abs:+.2f}</text>
+  {"".join(bars_svg)}
+</svg>
+"""
+            p5 = out_p / "fig5_quarterly_paired_gains.svg"
+            p5.write_text(svg5, encoding="utf-8")
+            rendered.append(p5)
+
+    # 2) Figure 1 SVG: Cumulative Model Ladder MAE & 2Q Block-Bootstrap 95% CI Forest Plot
+    gain_col = f"paired_mae_gain_vs_{bmk}_quarter_mean_pp"
+    f_keys = [k for k in m_dict.keys() if k not in {"z", "m0"} and gain_col in m_dict[k]]
+    if f_keys:
+        w1, h1 = 760, max(240, 76 + 32 * len(f_keys))
+        ml1, mr1, mt1, mb1 = 120, 44, 46, 36
+        pw1 = w1 - ml1 - mr1
+        all_pts: list[float] = [0.0, 0.10]
+        for k in f_keys:
+            gv = float(m_dict[k][gain_col])
+            ci = m_dict[k].get("circular_2q_boot_95ci_pp", m_dict[k].get("block_boot_95ci_pp", [gv, gv]))
+            all_pts.extend([gv, float(ci[0]), float(ci[1])])
+        span = max(0.25, max(abs(x) for x in all_pts)) * 1.18
+
+        def _x_px(val: float) -> float:
+            return ml1 + (val + span) / (2.0 * span) * pw1
+
+        x0 = _x_px(0.0)
+        rows_svg: list[str] = []
+        for idx, k in enumerate(f_keys):
+            cy = mt1 + 20 + idx * 30
+            gv = float(m_dict[k][gain_col])
+            mae_v = float(m_dict[k].get("quarter_equal_mae_pp", 0.0))
+            ci = m_dict[k].get("circular_2q_boot_95ci_pp", m_dict[k].get("block_boot_95ci_pp", [gv, gv]))
+            x_lo, x_hi, x_pt = _x_px(float(ci[0])), _x_px(float(ci[1])), _x_px(gv)
+            rows_svg.append(
+                f'<text x="{ml1 - 10}" y="{cy + 4}" text-anchor="end" font-size="11" font-weight="600" fill="#0f172a">'
+                f'{html.escape(k.upper())} ({mae_v:.2f})</text>'
+                f'<line x1="{x_lo:.1f}" y1="{cy}" x2="{x_hi:.1f}" y2="{cy}" stroke="#334155" stroke-width="1.8" />'
+                f'<circle cx="{x_pt:.1f}" cy="{cy}" r="4.2" fill="#0f766e" stroke="#0f172a" stroke-width="0.8" />'
+            )
+        svg1 = f"""<svg xmlns="http://www.w3.org/2000/svg" width="{w1}" height="{h1}" viewBox="0 0 {w1} {h1}" font-family="-apple-system,Segoe UI,Roboto,Arial,sans-serif">
+  <rect width="{w1}" height="{h1}" fill="#ffffff" />
+  <text x="{w1 / 2:.1f}" y="25" text-anchor="middle" font-size="13.5" font-weight="600" fill="#0f172a">Model Ladder MAE (pp) &amp; Paired Gain vs. {html.escape(bmk.upper())} ({html.escape(tbl_name[:36])})</text>
+  <line x1="{x0:.1f}" y1="{mt1}" x2="{x0:.1f}" y2="{h1 - mb1}" stroke="#dc2626" stroke-width="1.2" stroke-dasharray="4,3" />
+  {"".join(rows_svg)}
+  <text x="{ml1}" y="{h1 - 12}" font-size="10" fill="#475569">{-span:+.2f} pp</text>
+  <text x="{x0:.1f}" y="{h1 - 12}" text-anchor="middle" font-size="10" fill="#dc2626">0.00 pp ({html.escape(bmk.upper())})</text>
+  <text x="{w1 - mr1}" y="{h1 - 12}" text-anchor="end" font-size="10" fill="#475569">{span:+.2f} pp</text>
+</svg>
+"""
+        p1 = out_p / "fig1_model_ladder_forest.svg"
+        p1.write_text(svg1, encoding="utf-8")
+        rendered.append(p1)
+
+    return rendered
+
+
+def build_reproducibility_manifest(
+    model_diagnostics: dict[str, Any],
+    *,
+    pre_test_qc_decision: dict[str, Any] | None = None,
+    config_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Capture git revision, Python/OS runtime, installed library versions, and config/QC SHA-256 digests."""
+    repo_root = Path(__file__).resolve().parents[3]
+    git_sha = "unknown"
+    git_branch = "unknown"
+    git_dirty: bool | None = None
+    try:
+        git_sha = (
+            subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_root, stderr=subprocess.DEVNULL)
+            .decode("utf-8")
+            .strip()
+        )
+        git_branch = (
+            subprocess.check_output(
+                ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_root, stderr=subprocess.DEVNULL
+            )
+            .decode("utf-8")
+            .strip()
+        )
+        status_out = (
+            subprocess.check_output(["git", "status", "--porcelain"], cwd=repo_root, stderr=subprocess.DEVNULL)
+            .decode("utf-8")
+            .strip()
+        )
+        git_dirty = bool(status_out)
+    except Exception:
+        pass
+
+    cfg_p = Path(config_path) if config_path else (repo_root / "configs" / "protocol_v2.toml")
+    cfg_sha = None
+    if cfg_p.exists():
+        cfg_sha = hashlib.sha256(cfg_p.read_bytes()).hexdigest()
+
+    pkg_versions: dict[str, str | None] = {}
+    for pkg in (
+        "numpy",
+        "pandas",
+        "pyarrow",
+        "scipy",
+        "scikit-learn",
+        "lightgbm",
+        "torch",
+        "transformers",
+        "vllm",
+        "matplotlib",
+    ):
+        try:
+            pkg_versions[pkg] = importlib.metadata.version(pkg)
+        except importlib.metadata.PackageNotFoundError:
+            pkg_versions[pkg] = None
+
+    return {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "protocol_id": model_diagnostics.get("protocol_id", "earnings_readthrough_v2"),
+        "protocol_config_path": str(cfg_p.name) if cfg_p else None,
+        "protocol_config_sha256": cfg_sha,
+        "pre_test_qc_decision_sha256": (pre_test_qc_decision or {}).get("decision_sha256"),
+        "sealed_authorization_mode": model_diagnostics.get("sealed_authorization_mode"),
+        "source_control": {
+            "git_commit_sha": git_sha,
+            "git_branch": git_branch,
+            "git_dirty_working_tree": git_dirty,
+        },
+        "environment": {
+            "python_version": sys.version.split()[0],
+            "platform_system": platform.system(),
+            "platform_release": platform.release(),
+            "platform_machine": platform.machine(),
+            "packages": pkg_versions,
+        },
+        "nlp_temporal_provenance": {
+            "track_a_frozen_encoder": "yiyanghkust/finbert-pretrain",
+            "track_a_pinned_revision": "5b0dae1",
+            "track_a_checkpoint_date": "2021-09-15",
+            "test_window_start": "2022-01-01",
+            "zero_test_time_llm_dependency": True,
+        },
+        "public_data_reproduction_commands": [
+            "PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml ingest-panel",
+            "PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml fetch-filings",
+            "PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml export-v2-annotations",
+            "PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml train-v2-window-encoder",
+            "PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml evaluate-v2-qc-gates",
+            "PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml --permutations 500 run-v2-sealed-eval",
+        ],
+    }
+
+
 def export_results_bundle(
     scored_rows: list[dict[str, Any]],
     summary_tables: dict[str, Any],
@@ -390,6 +724,7 @@ def export_results_bundle(
     pre_test_qc_decision: dict[str, Any] | None = None,
     h2_directional_slopes: dict[str, Any] | None = None,
     include_interactive_inspector: bool = True,
+    config_path: str | Path | None = None,
 ) -> Path:
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
@@ -405,22 +740,53 @@ def export_results_bundle(
     _write_json("learned_coefficients.json", model_diagnostics)
     _write_json("falsification_stress_tests.json", falsification_report)
     _write_json("wins_and_failures_casebook.json", casebook)
+    _write_json(
+        "reproducibility_manifest.json",
+        build_reproducibility_manifest(
+            model_diagnostics,
+            pre_test_qc_decision=pre_test_qc_decision,
+            config_path=config_path,
+        ),
+    )
 
     if cohort_flow_ledger is not None:
         _write_json("cohort_flow_summary.json", cohort_flow_ledger)
+        flow_rows = _extract_cohort_flow_rows(cohort_flow_ledger)
+        if flow_rows:
+            flow_csv = out_p / "cohort_flow_table.csv"
+            with flow_csv.open("w", newline="", encoding="utf-8") as cf_f:
+                cf_w = csv.DictWriter(cf_f, fieldnames=["stage", "count", "notes"])
+                cf_w.writeheader()
+                for fr in flow_rows:
+                    cf_w.writerow(fr)
+            files_to_zip.append(flow_csv)
     if pre_test_qc_decision is not None:
         _write_json("pre_test_qc_decision.json", pre_test_qc_decision)
     if h2_directional_slopes is not None:
         _write_json("h2_directional_slopes.json", h2_directional_slopes)
 
+    ann_guide_src = Path(__file__).resolve().parents[3] / "docs" / "ANNOTATION_GUIDE_V2.md"
+    if ann_guide_src.exists():
+        ann_guide_dst = out_p / "ANNOTATION_GUIDE_V2.md"
+        if ann_guide_src.resolve() != ann_guide_dst.resolve():
+            shutil.copyfile(ann_guide_src, ann_guide_dst)
+        files_to_zip.append(ann_guide_dst)
+
     md_path = out_p / "RESULTS_SUMMARY.md"
     md_path.write_text(
-        _build_markdown_summary(summary_tables, model_diagnostics, falsification_report, h2_directional_slopes),
+        _build_markdown_summary(
+            summary_tables,
+            model_diagnostics,
+            falsification_report,
+            h2_directional_slopes,
+            casebook=casebook,
+            cohort_flow_ledger=cohort_flow_ledger,
+        ),
         encoding="utf-8",
     )
     files_to_zip.append(md_path)
 
-    # Compact row-level predictions CSV (supports both V2 P->G and V1 M0->M6 columns)
+    # Complete row-level predictions & SEC filing evidence-pointers CSV (Proposal Page 10 Paper Package)
     csv_path = out_p / "panel_predictions.csv"
     scalar_cols = [
         "row_id",
@@ -434,25 +800,56 @@ def export_results_bundle(
         "cik",
         "ticker",
         "period_end",
+        "days_since_quarter_close",
+        "actual_days_until_target_reports",
         "graph_as_of_date",
+        "latest_10k_accession_pit",
         "tnic_hhi",
+        "primary_source_available_et",
         "forecast_tau_et",
         "target_earliest_reveal_et",
         "num_announced_tnic_peers",
         "num_strict_aligned_peers",
         "num_staggered_peers",
+        "other_early_sic2_count",
+        "other_early_sic2_median_surprise_pp",
+        "b_target_pp",
+        "y_target_pp",
+        "orig_vintage_y_target_pp",
+        "r_target_revision_pp",
+        "is_recast_denominator",
+        "recast_wedge_pp",
+        "has_discontinued_ops_tag",
+        "sigma_i_pp",
         "primary_source_cik",
+        "primary_source_ticker",
+        "primary_source_8k_accession",
+        "primary_source_ex99_sha256",
+        "primary_source_cosine",
+        "primary_source_shared_terms",
+        "primary_source_b_pp",
+        "primary_source_yoy_pp",
         "primary_source_surprise_pp",
+        "primary_source_sign_mismatch",
+        "primary_source_basis_differs",
+        "primary_source_is_recast",
         "source_D_score",
         "source_C_score",
         "source_F_score",
-        "sigma_i_pp",
-        "y_target_pp",
+        "source_has_any_driver_evidence",
+        "source_has_offsetting_driver",
+        "source_has_mixed_segment_scope",
+        "source_lm_net_tone",
+        "source_D_span_text",
+        "source_C_span_text",
+        "source_F_span_text",
+        "source_offsetting_span_text",
         "pred_z_pp",
         "pred_p_pp",
         "pred_o_pp",
         "pred_n_pp",
         "pred_n_gbt_pp",
+        "pred_a_dict_pp",
         "pred_a_pp",
         "pred_g_capacity_pp",
         "pred_g_dict_pp",
@@ -484,11 +881,16 @@ def export_results_bundle(
         )
         files_to_zip.append(html_path)
 
+    svg_paths = _render_standalone_svg_figures(summary_tables, out_p)
+    files_to_zip.extend(svg_paths)
     fig_paths = _render_publication_figures(summary_tables, model_diagnostics, falsification_report, out_p)
     files_to_zip.extend(fig_paths)
 
     zip_path = out_p / bundle_zip_name
+    seen_names: set[str] = set()
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for fp in files_to_zip:
-            zf.write(fp, arcname=fp.name)
+            if fp.name not in seen_names:
+                seen_names.add(fp.name)
+                zf.write(fp, arcname=fp.name)
     return zip_path

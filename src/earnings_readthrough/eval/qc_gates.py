@@ -688,6 +688,50 @@ def assert_sealed_eval_authorized(decision: PreTestQCDecision) -> str:
     return "language_and_numerical_authorized"
 
 
+_GATE3_MASKED_LANGUAGE_PRED_COLS: tuple[str, ...] = (
+    "pred_a_dict_pp",
+    "pred_a_pp",
+    "pred_g_capacity_pp",
+    "pred_g_dict_pp",
+    "pred_g_pp",
+    "pred_m4_pp",
+    "pred_m5_dict_pp",
+    "pred_m5_core_pp",
+    "pred_m5_full_pp",
+    "pred_m5_pp",
+    "pred_m6_pp",
+)
+
+
+def mask_unsealed_language_outputs_for_gate3_halt(
+    scored_rows: list[dict[str, Any]],
+    model_diagnostics: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Strip unsealed language model forecasts & coefficients when Gate 3 halts language claims (Proposal Page 9).
+
+    Preserves numerical ladder predictions (`pred_z_pp..pred_n_gbt_pp`) and extracted attribution diagnostics
+    while guaranteeing zero unsealed `Model A` / `Model G` forecasts or weights leak into exported bundles.
+    """
+    masked_rows: list[dict[str, Any]] = []
+    for r in scored_rows:
+        rc = {k: v for k, v in r.items() if k not in _GATE3_MASKED_LANGUAGE_PRED_COLS}
+        masked_rows.append(rc)
+
+    masked_diag = dict(model_diagnostics)
+    last_c = dict(masked_diag.get("last_fold_coefs") or {})
+    for lk in ("a", "a_dict", "g_capacity", "g_dict", "g"):
+        last_c.pop(lk, None)
+    masked_diag["last_fold_coefs"] = last_c
+
+    cleaned_hist: list[dict[str, Any]] = []
+    for fh in masked_diag.get("fold_coef_history") or []:
+        fhc = {k: v for k, v in fh.items() if k not in {"a_coefs", "g_coefs", "g_converged", "g_iters"}}
+        cleaned_hist.append(fhc)
+    masked_diag["fold_coef_history"] = cleaned_hist
+    masked_diag["language_forecasts_masked_by_qc_gate3"] = True
+    return masked_rows, masked_diag
+
+
 def classify_v2_empirical_outcome_taxonomy(
     *,
     g_vs_a_gain_pp: float,

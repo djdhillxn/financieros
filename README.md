@@ -16,8 +16,8 @@ End-to-end empirical financial economics & NLP research codebase studying **whet
    - Exact `[char_start, char_end]` 3-sentence segmentation (`prose[char_start:char_end] == verbatim_span`) excluding safe-harbor notices (`TXN`), share buybacks (`LUV`), and forward guidance / non-sales expenses (`DAL`); clause-localized offsetting-driver polarity (Caterpillar Q3 2019); CIK-disjoint `1,200 / 250 / 100` annotation workflow; and frozen pre-2022 `FinBERT` (`5b0dae1`) / `ChronoBERT-20201231` window heads with zero test-time teacher dependencies.
 5. **Single-Stage Cumulative Revision Ladder (`Z -> P -> O -> N -> N_GBT -> A -> G`) & Signed QC Gates:**
    - Jointly refitted `5.0 pp` mean-loss ridge Huber regression on $r_{i,q} = g_{i,q} - b_{i,q}$ with training-fold p1/p99 pre-product winsorization, one common penalty $\lambda^* \in \{0.001, 0.01, 0.1, 1.0\}$ locked on `Model A` (`2020–2021` validation), depth-3 `N_GBT` nonlinear numerical challenger, matched-DOF `G_capacity` control, and Pre-Test QC Gates 1–4 (with automatic `drop C -> s * D only` contingency before unsealing `2022–2025`).
-6. **Circular Block Bootstrap, Panel EPA, Predetermined Challenges 01–03 & Interactive HTML Inspector:**
-   - 2-quarter and 4-quarter circular block bootstrap CIs, Qu–Timmermann–Zhu (2024) Panel EPA test, 3-way `(Target, Source, Quarter)` clustered SEs, Challenge 01 within-`(SIC2, Quarter)` joint `A & G` source shuffle (`movable_source_fraction`, zero cross-industry merging), Challenge 02–03 sensitivities, matched-quarter `H2` marginal transfer slopes, Figure 5 quarterly paired-gain bar chart, and standalone `interactive_readthrough_inspector.html`.
+6. **Fixed-$b$ HAR, Panel EPA, Predetermined Challenges 01–03, Interactive HTML Inspector & Paper Package:**
+   - 2-quarter and 4-quarter circular block bootstrap CIs, demeaning-unbiased Fixed-$b$ Bartlett Qu–Timmermann–Zhu (2024) Panel EPA test (invariant to firm fixed effects), Lazarus–Lewis–Stock–Watson (2018) Equal-Weighted Cosine (`EWC`) HAR, equal-quarter-weighted ($w_{i,q} = \frac{1}{Q N_q}$) 3-way `(Target, Source, Quarter)` clustered SEs, Challenge 01 within-`(SIC2, Quarter)` joint `A & G` source shuffle (`movable_source_fraction` & permutation-entropy audit, zero cross-industry merging), Challenge 02–03 sensitivities, distinct-source `H2a`/`H2b` counterfactual transfer slopes, standalone vector SVG/PNG plots, 2 detailed failure cases, `docs/ANNOTATION_GUIDE_V2.md`, `reproducibility_manifest.json`, and zero-server `interactive_readthrough_inspector.html`.
 
 ---
 
@@ -31,11 +31,13 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 #    and generate results/pilot_v2/interactive_readthrough_inspector.html
 PYTHONPATH=src python3 scripts/run_pilot_audit.py
 
-# 3. Run full-panel Protocol V2 workflow on Google Colab + Google Drive
-PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml --start-year 2011 ingest-panel
-PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml --start-year 2011 fetch-filings
+# 3. Run full-panel Protocol V2 workflow on Google Colab + Google Drive (auto-uses default_start_year = 2011)
+PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml ingest-panel
+PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml fetch-filings
 PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml export-v2-annotations
+# -> Complete human Gate 1-3 & blind window CSV sheets per docs/ANNOTATION_GUIDE_V2.md
 PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml train-v2-window-encoder
 PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml evaluate-v2-qc-gates
 PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml --permutations 500 run-v2-sealed-eval
+PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml archive-prospective-forecasts
 ```

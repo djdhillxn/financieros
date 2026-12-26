@@ -43,12 +43,20 @@ def _prepare_inspector_events(
         p_o = float(r.get("pred_o_pp", r.get("pred_m1_pp", p_p)))
         p_n = float(r.get("pred_n_pp", r.get("pred_m3_pp", p_o)))
         p_ngbt = float(r.get("pred_n_gbt_pp", p_n))
-        p_a = float(r.get("pred_a_pp", r.get("pred_m4_pp", p_n)))
-        p_gdict = float(r.get("pred_g_dict_pp", r.get("pred_m5_dict_pp", p_a)))
-        p_g = float(r.get("pred_g_pp", r.get("pred_m5_pp", p_a)))
 
-        gain_g_vs_a = abs(y_act - p_a) - abs(y_act - p_g)
-        gain_g_vs_n = abs(y_act - p_n) - abs(y_act - p_g)
+        has_language = ("pred_g_pp" in r and "pred_a_pp" in r) or ("pred_m5_pp" in r and "pred_m4_pp" in r)
+        if has_language:
+            p_a = float(r.get("pred_a_pp", r.get("pred_m4_pp", p_n)))
+            p_adict = float(r.get("pred_a_dict_pp", p_a))
+            p_gcap = float(r.get("pred_g_capacity_pp", p_a))
+            p_gdict = float(r.get("pred_g_dict_pp", r.get("pred_m5_dict_pp", p_a)))
+            p_g = float(r.get("pred_g_pp", r.get("pred_m5_pp", p_a)))
+            gain_g_vs_a = abs(y_act - p_a) - abs(y_act - p_g)
+            gain_g_vs_n = abs(y_act - p_n) - abs(y_act - p_g)
+        else:
+            p_a = p_adict = p_gcap = p_gdict = p_g = None
+            gain_g_vs_a = 0.0
+            gain_g_vs_n = abs(y_act - p_o) - abs(y_act - p_n)
 
         peers = r.get("announced_peers") or []
         p0 = peers[0] if peers else {}
@@ -97,6 +105,8 @@ def _prepare_inspector_events(
                 "source_b_pp": round(src_b, 2),
                 "source_s_pp": round(src_s, 2),
                 "sign_divergent": bool((src_yoy > 0 and src_s < 0) or (src_yoy < 0 and src_s > 0)),
+                "basis_differs": bool(int(r.get("primary_source_basis_differs", 0)) > 0),
+                "mixed_segment_scope": bool(int(r.get("source_has_mixed_segment_scope", 0)) > 0),
                 "is_recast": bool(int(r.get("is_recast_denominator", 0)) or int(r.get("primary_source_is_recast", 0))),
                 "other_sic2_count": int(r.get("other_early_sic2_count", 0)),
                 "D_score": round(d_sc, 3),
@@ -108,15 +118,18 @@ def _prepare_inspector_events(
                 "C_span": str(r.get("source_C_span_text", "")),
                 "F_span": str(r.get("source_F_span_text", "")),
                 "offsetting_span": str(r.get("source_offsetting_span_text", "")),
+                "has_language": has_language,
                 "actual_pp": round(y_act, 2),
                 "b_target_pp": round(b_t, 2),
                 "pred_P": round(p_p, 2),
                 "pred_O": round(p_o, 2),
                 "pred_N": round(p_n, 2),
                 "pred_N_GBT": round(p_ngbt, 2),
-                "pred_A": round(p_a, 2),
-                "pred_G_dict": round(p_gdict, 2),
-                "pred_G": round(p_g, 2),
+                "pred_A_dict": round(p_adict, 2) if p_adict is not None else None,
+                "pred_A": round(p_a, 2) if p_a is not None else None,
+                "pred_G_capacity": round(p_gcap, 2) if p_gcap is not None else None,
+                "pred_G_dict": round(p_gdict, 2) if p_gdict is not None else None,
+                "pred_G": round(p_g, 2) if p_g is not None else None,
                 "gain_G_vs_A": round(gain_g_vs_a, 3),
                 "gain_G_vs_N": round(gain_g_vs_n, 3),
             }
@@ -124,6 +137,16 @@ def _prepare_inspector_events(
 
     events.sort(key=lambda e: (e["quarter"], -abs(e["gain_G_vs_A"])), reverse=True)
     return events
+
+
+def _safe_script_json(payload: Any) -> str:
+    """Serialize JSON safely for inline `<script>` embedding (escapes `</`, U+2028, and U+2029)."""
+    return (
+        json.dumps(payload)
+        .replace("</", "<\\/")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def export_interactive_forecast_inspector(
@@ -138,8 +161,8 @@ def export_interactive_forecast_inspector(
     events = _prepare_inspector_events(scored_rows, max_events=max_events)
     meta = summary_metadata or {}
     safe_title = html.escape(title)
-    events_json = json.dumps(events).replace("</", "<\\/")
-    meta_json = json.dumps(meta).replace("</", "<\\/")
+    events_json = _safe_script_json(events)
+    meta_json = _safe_script_json(meta)
 
     html_doc = f"""<!DOCTYPE html>
 <html lang="en">
@@ -352,12 +375,32 @@ const EVENTS = {events_json};
 const META = {meta_json};
 
 function esc(s) {{
-  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }}
 
 function fmtPP(v) {{
   const n = Number(v || 0);
   return (n >= 0 ? "+" : "") + n.toFixed(2) + " pp";
+}}
+
+function computeQuarterEqualGain(evList) {{
+  if (!evList.length) return 0;
+  const byQ = new Map();
+  evList.forEach(e => {{
+    const q = e.quarter || "ALL";
+    if (!byQ.has(q)) byQ.set(q, []);
+    byQ.get(q).push(Number(e.gain_G_vs_A || 0));
+  }});
+  let qSum = 0;
+  byQ.forEach(arr => {{
+    qSum += arr.reduce((a, b) => a + b, 0) / arr.length;
+  }});
+  return qSum / byQ.size;
 }}
 
 function initFilters() {{
@@ -372,10 +415,15 @@ function initFilters() {{
 
   const strip = document.getElementById("kpiStrip");
   const nEv = EVENTS.length;
-  const meanGain = nEv ? (EVENTS.reduce((a, e) => a + e.gain_G_vs_A, 0) / nEv) : 0;
+  const hasLangAny = EVENTS.some(e => e.has_language);
+  const qEqGain = computeQuarterEqualGain(EVENTS);
+  const pooledGain = nEv ? (EVENTS.reduce((a, e) => a + e.gain_G_vs_A, 0) / nEv) : 0;
   strip.innerHTML = `
     <div class="kpi-pill">Events: <strong>${{nEv}}</strong></div>
-    <div class="kpi-pill">Pooled &Delta;(G vs A): <strong>${{fmtPP(meanGain)}}</strong></div>
+    ${{hasLangAny
+      ? `<div class="kpi-pill">Q-Equal &Delta;(G vs A): <strong>${{fmtPP(qEqGain)}}</strong></div>
+         <div class="kpi-pill">Pooled &Delta;(G vs A): <strong>${{fmtPP(pooledGain)}}</strong></div>`
+      : `<div class="kpi-pill">Mode: <strong>Numerical &amp; Extraction Only (Gate 3)</strong></div>`}}
     ${{META.protocol_id ? `<div class="kpi-pill">Protocol: <strong>${{esc(META.protocol_id)}}</strong></div>` : ""}}
   `;
 }}
@@ -417,13 +465,14 @@ function renderList() {{
     container.innerHTML = '<div style="padding:18px;color:#64748b;font-size:13px;">No matching company-quarter events.</div>';
     return;
   }}
-  container.innerHTML = filteredEvents.map(e => {{
-    const gainCls = e.gain_G_vs_A >= 0 ? "b-pos" : "b-neg";
+  container.innerHTML = filteredEvents.map((e, idx) => {{
+    const metricVal = e.has_language ? e.gain_G_vs_A : e.gain_G_vs_N;
+    const gainCls = metricVal >= 0 ? "b-pos" : "b-neg";
     return `
-      <div class="event-item ${{e.id === activeId ? 'active' : ''}}" onclick="selectEvent('${{esc(e.id)}}')">
+      <div class="event-item ${{e.id === activeId ? 'active' : ''}}" data-event-idx="${{idx}}" data-event-id="${{esc(e.id)}}">
         <div class="ev-top">
           <span>${{esc(e.source_ticker)}} &rarr; ${{esc(e.target_ticker)}} (${{esc(e.quarter)}})</span>
-          <span class="${{gainCls}}">${{e.gain_G_vs_A >= 0 ? '+' : ''}}${{e.gain_G_vs_A.toFixed(2)}} pp</span>
+          <span class="${{gainCls}}">${{metricVal >= 0 ? '+' : ''}}${{metricVal.toFixed(2)}} pp</span>
         </div>
         <div class="ev-sub">
           <span>s = ${{fmtPP(e.source_s_pp)}}</span>
@@ -431,6 +480,7 @@ function renderList() {{
           ${{e.C_score > 0 ? `<span class="badge b-c">C ${{e.C_score.toFixed(2)}}</span>` : ''}}
           ${{e.F_score > 0 ? `<span class="badge b-f">F ${{e.F_score.toFixed(2)}}</span>` : ''}}
           ${{e.has_offsetting ? `<span class="badge b-warn">Offsetting</span>` : ''}}
+          ${{e.basis_differs ? `<span class="badge b-warn">Adj Basis</span>` : ''}}
         </div>
       </div>`;
   }}).join("");
@@ -453,13 +503,21 @@ function renderDetail() {{
   const models = [
     ["Actual Disclosed Growth (g)", ev.actual_pp, "#0f172a", true],
     ["P — Persistence (b = g_{{q-1}})", ev.pred_P, "#94a3b8", false],
-    ["O — Own Firm + Prior Guidance", ev.pred_O, "#64748b", false],
+    ["O — Own Firm + USD Guidance", ev.pred_O, "#64748b", false],
     ["N — Numerical Peers (Linear)", ev.pred_N, "#475569", false],
-    ["N_GBT — Depth-3 Boosted Trees", ev.pred_N_GBT, "#334155", false],
-    ["A — Additive Language + Tone", ev.pred_A, "#0284c7", false],
-    ["G_dict — Phrase-Rule Conditional", ev.pred_G_dict, "#0d9488", false],
-    ["G — Conditional Language (s*D, s*C)", ev.pred_G, "#0f766e", false]
+    ["N_GBT — Depth-3 Huber Trees", ev.pred_N_GBT, "#334155", false]
   ];
+  if (ev.has_language) {{
+    if (ev.pred_A_dict !== null && ev.pred_A_dict !== undefined) {{
+      models.push(["A_dict — Phrase-Rule Additive", ev.pred_A_dict, "#38bdf8", false]);
+    }}
+    models.push(["A — Additive Language + Tone", ev.pred_A, "#0284c7", false]);
+    if (ev.pred_G_capacity !== null && ev.pred_G_capacity !== undefined) {{
+      models.push(["G_capacity — Matched-DOF Control", ev.pred_G_capacity, "#6366f1", false]);
+    }}
+    models.push(["G_dict — Phrase-Rule Conditional", ev.pred_G_dict, "#0d9488", false]);
+    models.push(["G — Conditional Language (s*D, s*C)", ev.pred_G, "#0f766e", false]);
+  }}
   const maxAbs = Math.max(10, ...models.map(m => Math.abs(m[1]))) * 1.15;
 
   const wfHtml = models.map(([label, val, color, isActual]) => {{
@@ -523,7 +581,8 @@ function renderDetail() {{
           <tr><td>2. Source Pre-Season Baseline (b_j*)</td><td>${{fmtPP(ev.source_b_pp)}}</td></tr>
           <tr><td>3. Source Growth Surprise (s_j* = g_j* - b_j*)</td><td>${{fmtPP(ev.source_s_pp)}} ${{ev.sign_divergent ? '<span class="badge b-warn">Sign Divergent</span>' : ''}}</td></tr>
           <tr><td>Other Early SIC2 Reporters by &tau;</td><td>${{ev.other_sic2_count}}</td></tr>
-          <tr><td>Denominator Recast Flag</td><td>${{ev.is_recast ? 'Recast Flagged' : 'Clean First-Filed'}}</td></tr>
+          <tr><td>Commentary vs. GAAP Basis</td><td>${{ev.basis_differs ? '<span class="badge b-warn">Adjusted/Organic Commentary</span>' : 'GAAP Aligned'}}</td></tr>
+          <tr><td>Denominator Recast Flag</td><td>${{ev.is_recast ? '<span class="badge b-warn">Recast Flagged</span>' : 'Clean First-Filed'}}</td></tr>
         </table>
       </div>
 
@@ -534,18 +593,27 @@ function renderDetail() {{
           <span class="badge b-c">C (Competition): ${{ev.C_score.toFixed(2)}}</span>
           <span class="badge b-f">F (Firm-Specific): ${{ev.F_score.toFixed(2)}}</span>
           <span class="badge b-f">LM Net Tone: ${{ev.lm_tone.toFixed(2)}}</span>
+          ${{ev.mixed_segment_scope ? '<span class="badge b-warn">Multi-Segment Scope</span>' : ''}}
         </div>
         ${{quotesHtml}}
       </div>
     </div>
 
     <div class="card">
-      <h2>4. Cumulative Forecast Revision Ladder (Target Baseline b_i = ${{fmtPP(ev.b_target_pp)}} | Conditional Gain &Delta;(G vs A) = ${{fmtPP(ev.gain_G_vs_A)}})</h2>
+      <h2>4. Cumulative Forecast Revision Ladder (Target Baseline b_i = ${{fmtPP(ev.b_target_pp)}} | ${{ev.has_language ? ('Conditional Gain &Delta;(G vs A) = ' + fmtPP(ev.gain_G_vs_A)) : ('Numerical Peer Gain &Delta;(N vs O) = ' + fmtPP(ev.gain_G_vs_N))}})</h2>
       ${{wfHtml}}
     </div>
   `;
 }}
 
+document.getElementById("eventList").addEventListener("click", (evt) => {{
+  const item = evt.target.closest(".event-item");
+  if (!item) return;
+  const idx = Number(item.getAttribute("data-event-idx"));
+  if (!Number.isNaN(idx) && filteredEvents[idx]) {{
+    selectEvent(filteredEvents[idx].id);
+  }}
+}});
 document.getElementById("searchBox").addEventListener("input", applyFilters);
 document.getElementById("regimeFilter").addEventListener("change", applyFilters);
 document.getElementById("sicFilter").addEventListener("change", applyFilters);
