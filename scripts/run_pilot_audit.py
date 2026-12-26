@@ -22,57 +22,38 @@ Fetches and audits real historical SEC EDGAR disclosures (`Form 8-K`, `companyfa
      exports the live HTML inspector, JSON manifest, and Markdown pilot audit report.
 """
 
-from __future__ import annotations
-
 from datetime import date
 import json
 from pathlib import Path
 import re
-from typing import Any
 
+from earnings_readthrough.clock import (
+    EarningsReleaseTimestamps, compute_forecast_cutoff_from_peer_et, compute_peer_dissemination_date_et,
+    parse_edgar_acceptance_et, resolve_target_earliest_reveal,
+)
 from earnings_readthrough.config import load_protocol
-from earnings_readthrough.edgar_client import PoliteEdgarClient
-from earnings_readthrough.entity_neuterer import build_universe_gazetteer
-from earnings_readthrough.eval.interactive_inspector import export_interactive_forecast_inspector
-from earnings_readthrough.ex99_parser import (
-    parse_complete_8k_release,
+from earnings_readthrough.edgar import PoliteEdgarClient
+from earnings_readthrough.evidence import (
+    build_release_evidence_windows, extract_release_attribution_dictionary_v2,
+    score_loughran_mcdonald_sentiment,
+)
+from earnings_readthrough.filings import (
+    extract_10k_cover_page_sic, extract_10k_item1_with_meta_from_html, has_leading_toc_leak,
     rank_candidate_earnings_exhibits,
 )
-from earnings_readthrough.graph.tnic_pit import (
-    PointInTimeGraphSnapshot,
-    anonymize_item1_company_identifiers,
-    build_pit_competitor_graph,
+from earnings_readthrough.masking import build_universe_gazetteer
+from earnings_readthrough.peers import anonymize_item1_company_identifiers, build_pit_competitor_graph
+from earnings_readthrough.report import export_interactive_forecast_inspector
+from earnings_readthrough.revenue import (
+    extract_quarterly_revenues, parse_complete_8k_release, reconcile_first_release_and_xbrl,
 )
-from earnings_readthrough.ingest.bulk_panel import (
-    all_entity_names_for_cik,
-    list_post_period_candidate_8ks,
-    match_latest_10k_pit,
-    match_post_period_8k_and_periodic,
-    merge_submission_filings,
-    resolve_entity_name_at_date,
-)
-from earnings_readthrough.ingest.item1_parser import (
-    extract_10k_cover_page_sic,
-    extract_10k_item1_with_meta_from_html,
-    has_leading_toc_leak,
-)
-from earnings_readthrough.nlp.dictionary_attribution import extract_release_attribution_dictionary_v2
-from earnings_readthrough.nlp.sentiment_lm import score_loughran_mcdonald_sentiment
-from earnings_readthrough.nlp.window_segmenter import build_release_evidence_windows
-from earnings_readthrough.pit_clock import (
-    EarningsReleaseTimestamps,
-    compute_forecast_cutoff_from_peer_et,
-    compute_peer_dissemination_date_et,
-    parse_edgar_acceptance_et,
-    resolve_target_earliest_reveal,
-)
-from earnings_readthrough.xbrl_engine import (
-    extract_quarterly_revenues,
-    reconcile_first_release_and_xbrl,
+from earnings_readthrough.universe import (
+    all_entity_names_for_cik, list_post_period_candidate_8ks, match_latest_10k_pit,
+    match_post_period_8k_and_periodic, merge_submission_filings, resolve_entity_name_at_date,
 )
 
 # Named historical cases + SIC 35-38 industrial cohort (ABT SIC 2834 separated as pharma_accounting_check)
-PILOT_TARGETS: tuple[tuple[str, str, str, str, tuple[date, date]], ...] = (
+PILOT_TARGETS = (
     # Proposal Worked Example B: Caterpillar & Terex Q3 2019 (SIC 35 Machinery)
     ("sic_35_machinery", "CAT", "0000018230", "2019Q3", (date(2019, 9, 25), date(2019, 10, 5))),
     ("sic_35_machinery", "TEX", "0000097216", "2019Q3", (date(2019, 9, 25), date(2019, 10, 5))),
@@ -99,7 +80,7 @@ PILOT_TARGETS: tuple[tuple[str, str, str, str, tuple[date, date]], ...] = (
 )
 
 # Live Form 10-K Item 1 & OpenTNIC-PIT industrial peer-graph cohorts (all four SIC 35-38 groups >= 2 peers)
-PILOT_10K_COHORTS: tuple[tuple[date, tuple[tuple[str, str, str], ...]], ...] = (
+PILOT_10K_COHORTS = (
     (
         date(2019, 6, 30),
         (
@@ -129,15 +110,11 @@ GOVERNANCE_TERM_BAN = frozenset(
 )
 
 
-def _load_merged_filings_with_overflow(
-    client: PoliteEdgarClient,
-    sub: dict[str, Any],
-    min_year: int = 2018,
-) -> list[dict[str, Any]]:
+def _load_merged_filings_with_overflow(client, sub, min_year=2018):
     """Fetch overflow submission JSON pages only if `recent` does not reach `min_year`."""
     recent_dates = sub.get("filings", {}).get("recent", {}).get("filingDate", [])
     oldest_recent = min(recent_dates) if recent_dates else "9999-12-31"
-    overflow_pages: list[dict[str, Any]] = []
+    overflow_pages = []
     if int(oldest_recent[:4]) > min_year:
         for fmeta in sub.get("filings", {}).get("files", []):
             fto = str(fmeta.get("filingTo") or "9999-12-31")
@@ -147,22 +124,18 @@ def _load_merged_filings_with_overflow(
     return merge_submission_filings(sub, overflow_pages, min_filing_year=min_year)
 
 
-def _audit_live_10k_cohorts(
-    client: PoliteEdgarClient,
-    subs_by_cik: dict[str, dict[str, Any]],
-    cfg: Any,
-) -> tuple[dict[str, Any], dict[tuple[str, str], float]]:
+def _audit_live_10k_cohorts(client, subs_by_cik, cfg):
     """Fetch real Form 10-K filings for SIC 35-38 cohorts, verify Item 1 hygiene, and build OpenTNIC-PIT."""
-    item1_audit_rows: list[dict[str, Any]] = []
-    pair_cosines: dict[tuple[str, str], float] = {}
-    snapshots_by_cutoff: dict[str, PointInTimeGraphSnapshot] = {}
+    item1_audit_rows = []
+    pair_cosines = {}
+    snapshots_by_cutoff = {}
 
     for cutoff_d, cohort_firms in PILOT_10K_COHORTS:
         min_yr = cutoff_d.year - 2
-        cohort_item1_rows: list[dict[str, Any]] = []
-        sic_by_cik: dict[str, int] = {}
-        gaz_entities: list[tuple[str, str]] = []
-        brand_probe_by_cik: dict[str, tuple[str, str, tuple[str, ...]]] = {}
+        cohort_item1_rows = []
+        sic_by_cik = {}
+        gaz_entities = []
+        brand_probe_by_cik = {}
 
         for ticker, cik, brand_probe in cohort_firms:
             sub = subs_by_cik.get(cik)
@@ -185,9 +158,9 @@ def _audit_live_10k_cohorts(
                 gaz_entities.append((hn, ""))
             brand_probe_by_cik[cik] = (ticker, brand_probe, hist_names)
 
-            item1_txt: str | None = None
+            item1_txt = None
             method = "none"
-            cov_sic: int | None = None
+            cov_sic = None
             acc10 = str(k10["accessionNumber"]) if k10 else ""
             doc10 = str(k10.get("primaryDocument") or "") if k10 else ""
             if k10 and doc10:
@@ -289,7 +262,7 @@ def _audit_live_10k_cohorts(
     return summary, pair_cosines
 
 
-def run_v2_pilot_audit() -> dict[str, Any]:
+def run_v2_pilot_audit():
     root = Path(__file__).resolve().parents[1]
     cfg = load_protocol(root / "configs" / "protocol_v2.toml")
     client = PoliteEdgarClient(
@@ -299,9 +272,9 @@ def run_v2_pilot_audit() -> dict[str, Any]:
     )
 
     distinct_ciks = sorted({cik for _, _, cik, _, _ in PILOT_TARGETS})
-    subs_by_cik: dict[str, dict[str, Any]] = {}
-    cf_by_cik: dict[str, dict[str, Any]] = {}
-    entities: list[tuple[str, str]] = []
+    subs_by_cik = {}
+    cf_by_cik = {}
+    entities = []
 
     for cik in distinct_ciks:
         sub = client.get_submissions(cik)
@@ -312,7 +285,7 @@ def run_v2_pilot_audit() -> dict[str, Any]:
         entities.append((str(sub.get("name", tkr)), tkr))
 
     gazetteer = build_universe_gazetteer(entities)
-    audited_records: list[dict[str, Any]] = []
+    audited_records = []
 
     for group_label, ticker, cik, q_label, (win_lo, win_hi) in PILOT_TARGETS:
         sub = subs_by_cik[cik]
@@ -354,7 +327,7 @@ def run_v2_pilot_audit() -> dict[str, Any]:
         chosen_8k = None
         chosen_ex_fname = None
         chosen_parsed = None
-        skipped_non_results_8ks: list[dict[str, str]] = []
+        skipped_non_results_8ks = []
 
         for c8k in cand_8ks:
             accn = str(c8k["accessionNumber"])
@@ -592,11 +565,11 @@ def run_v2_pilot_audit() -> dict[str, Any]:
     item1_graph_audit, live_pair_cosines = _audit_live_10k_cohorts(client, subs_by_cik, cfg)
 
     # Assemble live pilot peer->target pairs within (group, quarter_label) where target_reveal > source next_bd_tau
-    by_gq: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    by_gq = {}
     for rec in audited_records:
         by_gq.setdefault((rec["group"], rec["quarter_label"]), []).append(rec)
 
-    inspector_rows: list[dict[str, Any]] = []
+    inspector_rows = []
     for (grp, ql), items in sorted(by_gq.items()):
         with_tau = [it for it in items if it["next_business_day_cutoff_tau_et"]]
         with_tau.sort(key=lambda it: str(it["next_business_day_cutoff_tau_et"]))

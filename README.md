@@ -4,6 +4,35 @@ End-to-end empirical financial economics & NLP research codebase studying **whet
 
 ---
 
+## Where things live
+
+| File in `src/earnings_readthrough/` | What it does |
+| --- | --- |
+| `config.py` | Study settings from `configs/*.toml` |
+| `clock.py` | SEC filing calendar, and what was known when |
+| `edgar.py` | Downloads from the SEC, with checkpoints |
+| `filings.py` | Filing HTML to text, tables and dates, and the 10-K business section |
+| `revenue.py` | Revenue growth from press-release tables and XBRL |
+| `universe.py` | Which companies are in the study each quarter |
+| `peers.py` | Which companies sell similar products |
+| `panel.py` | The forecast rows, and why any row was dropped |
+| `masking.py` | Hides names, dates and numbers in the text |
+| `evidence.py` | The reasons a release states, found with word rules |
+| `text_models.py` | FinBERT, ChronoBERT and the large language model (graphics card) |
+| `annotation.py` | Review sheets for people, and their scoring |
+| `gates.py` | The four checks before the test years are opened |
+| `models.py` | Forecasts after the first similar company reports |
+| `all_peers_models.py` | Forecasts from every similar company that has reported |
+| `evaluation.py` | Errors and significance tests |
+| `hypothesis_tests.py` | Tests that could prove the first-peer result wrong |
+| `all_peers_tests.py` | Tests that could prove the all-peers result wrong |
+| `report.py` | Tables, figures, the interactive page and the results zip |
+| `cli.py` | The commands below |
+
+`tests/fake_sec.py` is a made-up SEC with a known answer. `tests/test_full_pipeline.py` runs the real commands on it.
+
+---
+
 ## Protocol V2 Architecture (`configs/protocol_v2.toml`)
 
 1. **Survivorship-Free Industrial Cohort & Attrition Conservation (`SIC 35–38`, `2011–2026`):**
@@ -24,7 +53,8 @@ End-to-end empirical financial economics & NLP research codebase studying **whet
 ## Quickstart (Zero-Dependency Local MacBook & Google Colab)
 
 ```bash
-# 1. Run full V1 + V2 unit and integration test suites locally (zero external packages required)
+# 1. Run every test. Without extra packages this takes seconds. With the data libraries (`pip install -e ".[core]"`)
+#    it also runs both studies start to finish on a made-up SEC with a known answer, which takes about two minutes.
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 
 # 2. Run live SEC EDGAR historical pilot audit (Caterpillar, Terex, Allison, Delta/United, SIC 35-38)
@@ -32,12 +62,12 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 PYTHONPATH=src python3 scripts/run_pilot_audit.py
 
 # 3. Run full-panel Protocol V2 workflow on Google Colab + Google Drive (auto-uses default_start_year = 2011)
-PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml ingest-panel
-PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml fetch-filings
-PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml export-v2-annotations
+PYTHONPATH=src python3 -m earnings_readthrough.cli --config configs/protocol_v2.toml ingest-panel
+PYTHONPATH=src python3 -m earnings_readthrough.cli --config configs/protocol_v2.toml fetch-filings
+PYTHONPATH=src python3 -m earnings_readthrough.cli --config configs/protocol_v2.toml export-v2-annotations
 # -> Complete human Gate 1-3 & blind window CSV sheets per docs/ANNOTATION_GUIDE_V2.md
-PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml train-v2-window-encoder
-PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml evaluate-v2-qc-gates
-PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml --permutations 500 run-v2-sealed-eval
-PYTHONPATH=src python3 scripts/colab_cli.py --config configs/protocol_v2.toml archive-prospective-forecasts
+PYTHONPATH=src python3 -m earnings_readthrough.cli --config configs/protocol_v2.toml train-v2-window-encoder
+PYTHONPATH=src python3 -m earnings_readthrough.cli --config configs/protocol_v2.toml evaluate-v2-qc-gates
+PYTHONPATH=src python3 -m earnings_readthrough.cli --config configs/protocol_v2.toml --permutations 500 run-v2-sealed-eval
+PYTHONPATH=src python3 -m earnings_readthrough.cli --config configs/protocol_v2.toml archive-prospective-forecasts
 ```

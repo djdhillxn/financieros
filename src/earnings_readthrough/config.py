@@ -1,23 +1,33 @@
-"""Typed loader for pre-registered experimental protocol configurations (v1 & v2)."""
-
-from __future__ import annotations
+"""Study settings, read from the TOML files in `configs/`."""
 
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 import tomllib
 
-SIC2_INDUSTRIAL_NAMES: dict[int, str] = {
+SIC2_INDUSTRIAL_NAMES = {
     35: "sic_35_machinery",
     36: "sic_36_electronics",
     37: "sic_37_transport_equip",
     38: "sic_38_instruments",
 }
 
-CALENDAR_FYE_MMDD_ALLOWED: frozenset[str] = frozenset(
+CALENDAR_FYE_MMDD_ALLOWED = frozenset(
     {
-        "1225", "1226", "1227", "1228", "1229", "1230", "1231",
-        "0101", "0102", "0103", "0104", "0105", "0106", "0107",
+        "1225",
+        "1226",
+        "1227",
+        "1228",
+        "1229",
+        "1230",
+        "1231",
+        "0101",
+        "0102",
+        "0103",
+        "0104",
+        "0105",
+        "0106",
+        "0107",
     }
 )
 
@@ -59,7 +69,7 @@ class QCGatesConfig:
     min_positive_estimation_sources_per_driver: int = 50
 
     @property
-    def min_valid_peer_rivalry_fraction(self) -> float:
+    def min_valid_peer_rivalry_fraction(self):
         return self.min_peer_rivalry_valid_pairs / max(self.peer_rivalry_sample_size, 1)
 
 
@@ -77,9 +87,9 @@ class ModelsConfig:
     vllm_max_model_len: int
     vllm_gpu_memory_utilization: float
     use_fixed_huber_delta_pp: bool = False
-    winsorize_quantiles: tuple[float, float] = (0.01, 0.99)
-    common_ridge_grid: tuple[float, ...] = (0.001, 0.01, 0.1, 1.0)
-    gbt_iter_grid: tuple[int, ...] = (25, 50, 100)
+    winsorize_quantiles: tuple = (0.01, 0.99)
+    common_ridge_grid: tuple = (0.001, 0.01, 0.1, 1.0)
+    gbt_iter_grid: tuple = (25, 50, 100)
     primary_track_a_encoder: str = "yiyanghkust/finbert-pretrain"
     primary_track_a_encoder_revision: str = "5b0dae1"
     secondary_track_a_chronobert: str = "manelalab/chrono-bert-v1-20201231"
@@ -90,15 +100,15 @@ class UniverseConfig:
     mode: str
     currency: str
     min_trailing_4q_revenue_usd: float
-    exclude_sic_ranges: tuple[tuple[int, int], ...]
+    exclude_sic_ranges: tuple
     retain_delisted_and_acquired: bool
-    core_sectors: dict[str, tuple[int, ...]]
-    primary_sic2_groups: tuple[int, ...] = (35, 36, 37, 38)
+    core_sectors: dict
+    primary_sic2_groups: tuple = (35, 36, 37, 38)
     require_calendar_fiscal_year_end: bool = False
     exclude_foreign_private_issuers: bool = True
     deduplicate_corporate_families: bool = True
 
-    def classify_core_sector(self, sic: int | None) -> str | None:
+    def classify_core_sector(self, sic):
         if sic is None:
             return None
         for lo, hi in self.exclude_sic_ranges:
@@ -114,7 +124,7 @@ class UniverseConfig:
                 return sector_name
         return None
 
-    def is_eligible_sic(self, sic: int | None) -> bool:
+    def is_eligible_sic(self, sic):
         if sic is None:
             return False
         for lo, hi in self.exclude_sic_ranges:
@@ -124,7 +134,7 @@ class UniverseConfig:
             return self.classify_core_sector(sic) is not None
         return True
 
-    def is_eligible_fiscal_year_end(self, fye_mmdd: str | None) -> bool:
+    def is_eligible_fiscal_year_end(self, fye_mmdd):
         if not self.require_calendar_fiscal_year_end:
             return True
         if not fye_mmdd:
@@ -132,7 +142,7 @@ class UniverseConfig:
         norm = str(fye_mmdd).strip().replace("-", "")[:4].zfill(4)
         return norm in CALENDAR_FYE_MMDD_ALLOWED
 
-    def is_calendar_quarter_end(self, period_end: date, tolerance_days: int = 7) -> bool:
+    def is_calendar_quarter_end(self, period_end, tolerance_days=7):
         if not self.require_calendar_fiscal_year_end:
             return True
         candidates = (
@@ -152,7 +162,7 @@ class ClockConfig:
     target_unannounced_rule: str
     target_safety_buffer_days: int
     strict_period_end_alignment_max_days: int
-    staggered_bellwether_period_diff_days: tuple[int, int]
+    staggered_bellwether_period_diff_days: tuple
     min_peer_lead_days: int
     max_peer_lead_days: int
     primary_clock_mode: str = "pre_target_3d"
@@ -164,11 +174,11 @@ class ClockConfig:
 
 @dataclass(frozen=True)
 class XBRLConfig:
-    revenue_concepts_priority: tuple[str, ...]
-    q_standalone_duration_days: tuple[int, int]
-    q_retail_16wk_duration_days: tuple[int, int]
-    q3_ytd_duration_days: tuple[int, int]
-    fy_duration_days: tuple[int, int]
+    revenue_concepts_priority: tuple
+    q_standalone_duration_days: tuple
+    q_retail_16wk_duration_days: tuple
+    q3_ytd_duration_days: tuple
+    fy_duration_days: tuple
     use_sec_frame_tag: bool
     selection_rule: str
     reconciliation_max_dollar_diff_pct: float = 0.50
@@ -179,16 +189,16 @@ class XBRLConfig:
 
 @dataclass(frozen=True)
 class SplitsConfig:
-    train: tuple[date, date]
-    validation: tuple[date, date]
-    historical_test: tuple[date, date]
-    prospective_post_cutoff_holdout: tuple[date, date]
-    nlp_train: tuple[date, date] = (date(2013, 1, 1), date(2016, 12, 31))
-    nlp_threshold_dev: tuple[date, date] = (date(2017, 1, 1), date(2017, 12, 31))
-    nlp_blind_audit: tuple[date, date] = (date(2018, 1, 1), date(2019, 12, 31))
-    track_b_post_cutoff: tuple[date, date] = (date(2025, 1, 1), date(2026, 12, 31))
+    train: tuple
+    validation: tuple
+    historical_test: tuple
+    prospective_post_cutoff_holdout: tuple
+    nlp_train: tuple = (date(2013, 1, 1), date(2016, 12, 31))
+    nlp_threshold_dev: tuple = (date(2017, 1, 1), date(2017, 12, 31))
+    nlp_blind_audit: tuple = (date(2018, 1, 1), date(2019, 12, 31))
+    track_b_post_cutoff: tuple = (date(2025, 1, 1), date(2026, 12, 31))
 
-    def assign_split(self, period_end: date) -> str:
+    def assign_split(self, period_end):
         for name, (lo, hi) in (
             ("train", self.train),
             ("validation", self.validation),
@@ -199,7 +209,7 @@ class SplitsConfig:
                 return name
         return "out_of_window"
 
-    def assign_nlp_split(self, period_end: date) -> str:
+    def assign_nlp_split(self, period_end):
         for name, (lo, hi) in (
             ("nlp_train", self.nlp_train),
             ("nlp_threshold_dev", self.nlp_threshold_dev),
@@ -223,18 +233,18 @@ class ProtocolConfig:
     xbrl: XBRLConfig
     splits: SplitsConfig
     models: ModelsConfig
-    deacs_channels: tuple[str, ...]
+    deacs_channels: tuple
     graph: GraphConfig = GraphConfig()
     qc_gates: QCGatesConfig = QCGatesConfig()
     secondary_comparison: str = "G_vs_N_paired_quarter_equal_mae"
-    core_v2_labels: tuple[str, ...] = ("D_shared_demand", "C_competition", "F_firm_specific")
+    core_v2_labels: tuple = ("D_shared_demand", "C_competition", "F_firm_specific")
 
 
-def _parse_date_pair(raw: list[str]) -> tuple[date, date]:
+def _parse_date_pair(raw):
     return (date.fromisoformat(raw[0]), date.fromisoformat(raw[1]))
 
 
-def load_protocol(path: str | Path) -> ProtocolConfig:
+def load_protocol(path):
     p = Path(path)
     with p.open("rb") as f:
         raw = tomllib.load(f)

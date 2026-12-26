@@ -10,8 +10,6 @@ Uses the unified `match_post_period_8k_and_periodic` and `parse_complete_8k_rele
 and saves auditable JSON manifests and SHA-256 document hashes under `data_manifests/`.
 """
 
-from __future__ import annotations
-
 from dataclasses import asdict, dataclass
 from datetime import date
 import json
@@ -19,30 +17,20 @@ from pathlib import Path
 import re
 import statistics
 
-from earnings_readthrough.config import load_protocol
-from earnings_readthrough.edgar_client import PoliteEdgarClient
-from earnings_readthrough.entity_neuterer import (
-    build_universe_gazetteer,
-    extract_self_aliases_and_patterns,
-)
-from earnings_readthrough.ex99_parser import (
-    parse_complete_8k_release,
-    parse_html_document,
-    select_earnings_exhibit_filename,
-)
-from earnings_readthrough.ingest.bulk_panel import (
-    match_post_period_8k_and_periodic,
-    merge_submission_filings,
-)
-from earnings_readthrough.pit_clock import (
-    EarningsReleaseTimestamps,
-    evaluate_peer_target_clock,
-    parse_edgar_acceptance_et,
+from earnings_readthrough.clock import (
+    EarningsReleaseTimestamps, evaluate_peer_target_clock, parse_edgar_acceptance_et,
     resolve_target_earliest_reveal,
 )
-from earnings_readthrough.xbrl_engine import QuarterlyRevenueRecord, extract_quarterly_revenues
+from earnings_readthrough.config import load_protocol
+from earnings_readthrough.edgar import PoliteEdgarClient
+from earnings_readthrough.filings import parse_html_document
+from earnings_readthrough.masking import build_universe_gazetteer, extract_self_aliases_and_patterns
+from earnings_readthrough.revenue import (
+    extract_quarterly_revenues, parse_complete_8k_release, select_earnings_exhibit_filename,
+)
+from earnings_readthrough.universe import match_post_period_8k_and_periodic, merge_submission_filings
 
-PHASE0_COHORT: tuple[tuple[str, str, str], ...] = (
+PHASE0_COHORT = (
     # Airlines & Transport (SIC 4512)
     ("airlines_transport", "DAL", "0000027904"),
     ("airlines_transport", "UAL", "0000100517"),
@@ -70,7 +58,7 @@ PHASE0_COHORT: tuple[tuple[str, str, str], ...] = (
     ("medtech_industrials", "SYK", "0000310764"),
 )
 
-AUDIT_QUARTER_WINDOWS: dict[str, tuple[date, date]] = {
+AUDIT_QUARTER_WINDOWS = {
     "2024Q2": (date(2024, 6, 15), date(2024, 7, 7)),
     "2024Q4": (date(2024, 12, 20), date(2025, 1, 7)),
     "2025Q2": (date(2025, 6, 15), date(2025, 7, 7)),
@@ -111,13 +99,13 @@ class FirmQuarterAuditRow:
     organic_or_cc_growth_pp: float | None
     has_forward_guidance: bool
     forward_guidance_summary: str | None
-    driver_channels_detected: list[str]
-    sample_driver_quotes: dict[str, str]
+    driver_channels_detected: list
+    sample_driver_quotes: dict
     self_brand_leaked_in_neutered: bool = False
     prose_table_bloat_line_ratio: float | None = None
 
 
-def _compute_table_line_bloat_ratio(text: str | None) -> float:
+def _compute_table_line_bloat_ratio(text):
     """Fraction of lines dominated by >= 3 standalone numbers (measures accounting table bloat)."""
     if not text:
         return 0.0
@@ -133,7 +121,7 @@ def _compute_table_line_bloat_ratio(text: str | None) -> float:
     return round(num_heavy / len(lines), 4)
 
 
-def run_audit() -> None:
+def run_audit():
     root = Path(__file__).resolve().parents[1]
     cfg = load_protocol(root / "configs" / "protocol_v1.toml")
     client = PoliteEdgarClient(
@@ -145,18 +133,18 @@ def run_audit() -> None:
     manifest_dir.mkdir(parents=True, exist_ok=True)
 
     # Pre-load submissions once to build the cross-cohort peer gazetteer
-    submissions_by_cik: dict[str, dict] = {}
-    cohort_entities: list[tuple[str, str]] = []
+    submissions_by_cik = {}
+    cohort_entities = []
     for _, ticker, cik in PHASE0_COHORT:
         sub = client.get_submissions(cik)
         submissions_by_cik[cik] = sub
         cohort_entities.append((str(sub.get("name", ticker)), ticker))
     peer_gazetteer = build_universe_gazetteer(cohort_entities)
 
-    audit_rows: list[FirmQuarterAuditRow] = []
-    ts_by_sector_q: dict[tuple[str, str], list[tuple[FirmQuarterAuditRow, EarningsReleaseTimestamps]]] = {}
-    raw_bloat_ratios: list[float] = []
-    prose_bloat_ratios: list[float] = []
+    audit_rows = []
+    ts_by_sector_q = {}
+    raw_bloat_ratios = []
+    prose_bloat_ratios = []
 
     for sector, ticker, cik in PHASE0_COHORT:
         sub = submissions_by_cik[cik]
@@ -176,9 +164,7 @@ def run_audit() -> None:
         )
 
         for q_label, (win_lo, win_hi) in AUDIT_QUARTER_WINDOWS.items():
-            matches: list[QuarterlyRevenueRecord] = [
-                r for r in q_revs if win_lo <= r.period_end <= win_hi
-            ]
+            matches = [r for r in q_revs if win_lo <= r.period_end <= win_hi]
             if not matches:
                 print(f"[WARN] No XBRL quarter in {q_label} for {ticker} ({cik})")
                 continue
@@ -187,24 +173,24 @@ def run_audit() -> None:
                 merged_filings, xrec.period_end
             )
 
-            item202_dt: date | None = None
-            ex99_fname: str | None = None
-            ex99_sha: str | None = None
-            ex99_dateline: date | None = None
-            tbl_rev_usd: float | None = None
-            tbl_yoy_pp: float | None = None
-            tbl_diff_pct: float | None = None
-            org_pp: float | None = None
+            item202_dt = None
+            ex99_fname = None
+            ex99_sha = None
+            ex99_dateline = None
+            tbl_rev_usd = None
+            tbl_yoy_pp = None
+            tbl_diff_pct = None
+            org_pp = None
             has_guide = False
-            guide_sum: str | None = None
-            driver_channels: list[str] = []
-            sample_quotes: dict[str, str] = {}
+            guide_sum = None
+            driver_channels = []
+            sample_quotes = {}
             brand_leaked = False
-            prose_bloat: float | None = None
+            prose_bloat = None
 
             eight_k_acc_et = None
-            eight_k_fdate: date | None = None
-            eight_k_rdate: date | None = None
+            eight_k_fdate = None
+            eight_k_rdate = None
             eight_k_accn = None
 
             if main_8k is not None:
@@ -352,8 +338,8 @@ def run_audit() -> None:
             ts_by_sector_q.setdefault((sector, q_label), []).append((row, ev_ts))
 
     # Evaluate all ordered intra-sector (peer j -> target i) candidate pairs
-    certified_pairs: list[dict] = []
-    rejected_reasons: dict[str, int] = {}
+    certified_pairs = []
+    rejected_reasons = {}
 
     for (sector, q_label), entries in sorted(ts_by_sector_q.items()):
         for row_j, ts_j in entries:
